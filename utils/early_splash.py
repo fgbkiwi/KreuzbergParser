@@ -20,10 +20,11 @@ logger = logging.getLogger(__name__)
 _INSTANCE: Optional["EarlySplash"] = None
 _DEBUG_LOG: Optional[Path] = None
 
-# Match the baked-in "Kiwi Down" baseline in the source GIF (480x526).
-_SRC_WIDTH = 480
+# Match the baked-in "Kiwi Down" baseline in the source GIF (478x526; dark
+# side lines already cropped and corners rounded in the asset itself).
+_SRC_WIDTH = 478
 _SRC_HEIGHT = 526
-_SPLASH_SIDE_CROP_PX = 1
+_SPLASH_SIDE_CROP_PX = 0
 _DISPLAY_WIDTH = 440
 # "Aguarde..." sits just below the animated "Kiwi Down" lettering.
 _AGUARDE_Y_RATIO = 0.935

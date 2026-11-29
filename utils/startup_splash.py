@@ -28,20 +28,20 @@ _lock = threading.Lock()
 
 
 def _resolve_logo(base_dir: Optional[Path] = None) -> Optional[Path]:
-    """Locate assets/kreuzberg-parser.png relative to package or CWD."""
+    """Locate assets/kiwi_down.gif relative to package or CWD."""
     candidates: list[Path] = []
     if base_dir is not None:
-        candidates.append(base_dir / "assets" / "kreuzberg-parser.png")
-        candidates.append(base_dir / "kreuzberg-parser.png")
+        candidates.append(base_dir / "assets" / "kiwi_down.gif")
+        candidates.append(base_dir / "kiwi_down.gif")
     # PACKAGE_DIR when config is already importable (dev / after path setup).
     try:
         from config import Config
 
-        candidates.append(Config.PACKAGE_DIR / "assets" / "kreuzberg-parser.png")
+        candidates.append(Config.PACKAGE_DIR / "assets" / "kiwi_down.gif")
     except Exception:
         pass
     here = Path(__file__).resolve().parent.parent
-    candidates.append(here / "assets" / "kreuzberg-parser.png")
+    candidates.append(here / "assets" / "kiwi_down.gif")
     env = (os.environ.get("KREUZBERG_PARSER_SPLASH_IMAGE") or "").strip()
     if env:
         candidates.insert(0, Path(env))

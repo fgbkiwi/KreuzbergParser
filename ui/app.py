@@ -46,9 +46,9 @@ logger = logging.getLogger(__name__)
 _UI_FLUSH_INTERVAL_S = 0.3
 _MAX_VISIBLE_LOG_LINES = 200
 _SPLASH_DURATION_S = 4.0
-_SPLASH_GIF_WIDTH = 480
+_SPLASH_GIF_WIDTH = 478
 _SPLASH_GIF_HEIGHT = 526
-_SPLASH_SIDE_CROP_PX = 1
+_SPLASH_SIDE_CROP_PX = 0
 _SPLASH_DISPLAY_HEIGHT = 560
 _SPLASH_CORNER_RADIUS = 28
 # Matches utils.early_splash: caption under the GIF's own "Kiwi Down".

@@ -5,7 +5,7 @@ Run with system Python (``/usr/bin/python3`` + ``python3-gi``), not the
 bundled venv — the venv may lack PyGObject.
 
 Usage:
-    python3 splash.py --image /path/to/logo.png [--title KreuzbergParser]
+    python3 splash.py --image /path/to/kiwi_down.gif [--title KreuzbergParser]
                       [--message "Iniciando…"] [--ready-file /tmp/ready]
 
 Exits when the ready-file appears, on SIGTERM/SIGINT, or when the window
@@ -20,9 +20,52 @@ import signal
 import sys
 
 
+# Same display width as the Windows early splash (utils/early_splash.py).
+_DISPLAY_WIDTH = 440
+
+
+def _add_image(box, image_path, GLib, Gtk, GdkPixbuf) -> None:
+    """Pack the splash image into ``box``, animating GIFs frame by frame.
+
+    GdkPixbuf cannot scale a PixbufAnimation directly, so each frame is
+    scaled as it is shown.
+    """
+    anim = GdkPixbuf.PixbufAnimation.new_from_file(image_path)
+    src_w, src_h = anim.get_width(), anim.get_height()
+    scale = min(1.0, _DISPLAY_WIDTH / src_w) if src_w > 0 else 1.0
+    disp_w = max(1, int(src_w * scale))
+    disp_h = max(1, int(src_h * scale))
+
+    def _scaled(pixbuf):
+        if scale == 1.0:
+            return pixbuf
+        return pixbuf.scale_simple(disp_w, disp_h, GdkPixbuf.InterpType.BILINEAR)
+
+    if anim.is_static_image():
+        image = Gtk.Image.new_from_pixbuf(_scaled(anim.get_static_image()))
+        box.pack_start(image, False, False, 0)
+        return
+
+    frames = anim.get_iter(None)
+    image = Gtk.Image.new_from_pixbuf(_scaled(frames.get_pixbuf()))
+    box.pack_start(image, False, False, 0)
+
+    def _next_frame() -> bool:
+        frames.advance(None)
+        image.set_from_pixbuf(_scaled(frames.get_pixbuf()))
+        delay = frames.get_delay_time()
+        if delay >= 0:
+            GLib.timeout_add(max(20, delay), _next_frame)
+        return False
+
+    delay = frames.get_delay_time()
+    if delay >= 0:
+        GLib.timeout_add(max(20, delay), _next_frame)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="KreuzbergParser startup splash")
-    parser.add_argument("--image", required=True, help="Path to PNG logo")
+    parser.add_argument("--image", required=True, help="Path to splash image (animated GIF or PNG)")
     parser.add_argument("--title", default="KreuzbergParser")
     parser.add_argument("--message", default="Iniciando…")
     parser.add_argument(
@@ -59,11 +102,7 @@ def main() -> int:
     win.add(box)
 
     try:
-        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-            image_path, 160, 160, True
-        )
-        image = Gtk.Image.new_from_pixbuf(pixbuf)
-        box.pack_start(image, False, False, 0)
+        _add_image(box, image_path, GLib, Gtk, GdkPixbuf)
     except Exception:
         # Still show text if the image fails to load.
         pass

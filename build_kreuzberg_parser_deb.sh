@@ -311,10 +311,10 @@ done
 
 mkdir -p "${APP_STAGING}/assets"
 install -m 0644 "$ICON_SOURCE" "${APP_STAGING}/assets/KiwiDown.ico"
-# Logo da splash (GTK). O ícone do menu vem do .ico, não deste PNG.
-if [[ -f "${ROOT}/assets/kreuzberg-parser.png" ]]; then
-  install -m 0644 "${ROOT}/assets/kreuzberg-parser.png" \
-    "${APP_STAGING}/assets/kreuzberg-parser.png"
+# Splash animada (GTK). O ícone do menu vem do .ico, não deste GIF.
+if [[ -f "${ROOT}/assets/kiwi_down.gif" ]]; then
+  install -m 0644 "${ROOT}/assets/kiwi_down.gif" \
+    "${APP_STAGING}/assets/kiwi_down.gif"
 fi
 # GTK splash helper (run via /usr/bin/python3 + python3-gi, not the venv).
 install -m 0644 "${PACKAGING_DIR}/splash.py" "${APP_STAGING}/splash.py"
