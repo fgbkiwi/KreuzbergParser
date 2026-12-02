@@ -164,13 +164,6 @@ class PageImageInfo:
         # Tall phone screenshots
         if self.height >= PRINT_MIN_HEIGHT and self.aspect_hw >= PRINT_MIN_ASPECT:
             return True
-        # Gov.br horizontal strips are content for ID cards
-        if (
-            self.width >= GOVBR_STRIP_MIN_WIDTH
-            and self.height <= GOVBR_STRIP_MAX_HEIGHT
-            and self.width > self.height * 2
-        ):
-            return True
         return False
 
 
@@ -309,32 +302,32 @@ def extract_cnj_process_number(
     pdf_path: Optional[Path] = None,
 ) -> Optional[str]:
     """Extract CNJ process number from filename, metadata, or free text."""
-    candidates: List[str] = []
-    for source in sources:
-        if source:
-            candidates.append(str(source))
-
+    candidates: List[str] = [str(source) for source in sources if source]
     if pdf_path is not None:
-        candidates.append(Path(pdf_path).stem)
-        candidates.append(Path(pdf_path).name)
-        meta_title = _pdf_info_field(pdf_path, "Title")
-        if meta_title:
-            candidates.append(meta_title)
-        meta_subject = _pdf_info_field(pdf_path, "Subject")
-        if meta_subject:
-            candidates.append(meta_subject)
+        p = Path(pdf_path)
+        candidates.extend((p.stem, p.name))
 
     for text in candidates:
         match = CNJ_PROCESS_RE.search(text)
         if match:
             return match.group(0)
+
+    if pdf_path is not None:
+        fields = _pdf_info_fields(Path(pdf_path), ("Title", "Subject"))
+        for key in ("Title", "Subject"):
+            val = fields.get(key)
+            if not val:
+                continue
+            match = CNJ_PROCESS_RE.search(val)
+            if match:
+                return match.group(0)
     return None
 
 
-def _pdf_info_field(pdf_path: Path, field: str) -> Optional[str]:
+def _pdf_info_fields(pdf_path: Path, fields: Sequence[str]) -> Dict[str, str]:
     pdfinfo = poppler_tool("pdfinfo")
     if pdfinfo is None:
-        return None
+        return {}
     try:
         output = subprocess.check_output(
             [pdfinfo, str(pdf_path)],
@@ -342,12 +335,18 @@ def _pdf_info_field(pdf_path: Path, field: str) -> Optional[str]:
             **subprocess_kwargs(text=True),
         )
     except (subprocess.CalledProcessError, OSError, UnicodeError):
-        return None
-    prefix = f"{field}:"
+        return {}
+    wanted = {f"{field}:" for field in fields}
+    found: Dict[str, str] = {}
     for line in output.splitlines():
-        if line.startswith(prefix):
-            return line.split(":", 1)[1].strip()
-    return None
+        for prefix in wanted:
+            if line.startswith(prefix):
+                found[prefix[:-1]] = line.split(":", 1)[1].strip()
+    return found
+
+
+def _pdf_info_field(pdf_path: Path, field: str) -> Optional[str]:
+    return _pdf_info_fields(pdf_path, (field,)).get(field)
 
 
 def extract_pje_stamp(text: str) -> PJeStampMeta:
@@ -644,7 +643,8 @@ def extract_page_images_to_dir(
                 str(page_num),
                 "-l",
                 str(page_num),
-                "-all",
+                "-png",
+                "-j",
                 str(pdf_path),
                 str(root),
             ],
@@ -667,19 +667,27 @@ def extract_page_images_to_dir(
     by_num = {img.num: img for img in (page_images or [])}
     meaningful: List[Path] = []
     for path in saved:
+        skip = False
         if path.stat().st_size < 2048:
-            continue
-        idx = _image_index_from_name(path)
-        info = by_num.get(idx) if idx is not None else None
-        if info is None and idx is not None:
-            info = by_num.get(idx + 1)
-        if info is not None and (
-            info.is_logo_or_icon() or info.is_banner_or_footer_image()
-        ):
-            continue
-        if info is not None and not info.is_content_figure():
-            continue
-        if info is None and _file_looks_like_logo(path):
+            skip = True
+        else:
+            idx = _image_index_from_name(path)
+            info = by_num.get(idx) if idx is not None else None
+            if info is None and idx is not None:
+                info = by_num.get(idx + 1)
+            if info is not None and (
+                info.is_logo_or_icon()
+                or info.is_banner_or_footer_image()
+                or not info.is_content_figure()
+            ):
+                skip = True
+            elif info is None and _file_looks_like_logo(path):
+                skip = True
+        if skip:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
             continue
         meaningful.append(path)
     return meaningful
@@ -765,29 +773,20 @@ def classify_page(
     )
     _ = residual_hybrid_chars  # kept for API compat; usability uses native floor
 
+    _ = is_petition_like  # kept for API compat; usable text + figures is always hybrid
     if force_image_ocr and not usable_residual:
         page_class = "image_page"
-    elif overlay_only and (has_full_page or has_content_figures):
+    elif overlay_only:
+        # Either overlay+figures (scanned/photo) or no text/figures (blank/vector form)
         page_class = "image_page"
-    elif overlay_only and not has_content_figures:
-        # No text, no figures — still try raster OCR (blank-ish or vector form)
-        page_class = "image_page"
-    elif usable_residual and has_content_figures and not has_full_page:
-        # Real native text + content figures (petition with frames)
-        page_class = "hybrid"
-    elif usable_residual and has_content_figures and has_full_page and is_petition_like:
-        # Petition-like with a large embedded figure: hybrid to avoid wiping text
-        page_class = "hybrid"
-    elif usable_residual and not has_content_figures:
-        page_class = "native"
-    elif usable_residual and has_content_figures:
-        page_class = "hybrid"
+    elif usable_residual:
+        page_class = "hybrid" if has_content_figures else "native"
     elif residual_chars >= residual_native_chars and not has_full_page:
         # Long residual that failed usability (encoding soup) without a full-page
         # scan: OCR only when there are content figures; else keep native.
         page_class = "image_page" if has_content_figures else "native"
     else:
-        page_class = "image_page" if (has_content_figures or overlay_only) else "native"
+        page_class = "image_page" if has_content_figures else "native"
 
     subtype = _infer_subtype(page_class, all_imgs, content_images, strip_count)
 

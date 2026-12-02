@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # Build script: KreuzbergParser (Pynsist + NSIS) com version bump
 # e publicacao da Release no GitHub.
 #
@@ -227,14 +227,28 @@ $venvSp  = Join-Path $ScriptDir ".venv\Lib\site-packages"
 Write-Host "  Preparando flet_desktop/app/flet-windows.zip no venv..." -ForegroundColor Gray
 $fletAppInVenv = Join-Path $venvSp "flet_desktop\app"
 New-Item -ItemType Directory -Force -Path $fletAppInVenv | Out-Null
+$fletVer = & $PYTHON_EXE -c "import flet_desktop.version as v; print(v.version)"
+if ($LASTEXITCODE -ne 0 -or -not $fletVer) {
+    Write-Error "Nao foi possivel ler flet_desktop.version no venv."
+    exit 1
+}
+$fletVer = $fletVer.ToString().Trim()
 $fletZipVenv = Join-Path $fletAppInVenv "flet-windows.zip"
-if (-not (Test-Path $fletZipVenv)) {
-    $fletVer = & $PYTHON_EXE -c "import flet_desktop.version as v; print(v.version)"
-    if ($LASTEXITCODE -ne 0 -or -not $fletVer) {
-        Write-Error "Nao foi possivel ler flet_desktop.version no venv."
-        exit 1
+$fletZipVerFile = Join-Path $fletAppInVenv "flet-windows.zip.version"
+if (Test-Path $fletZipVenv) {
+    $cachedZipVer = ""
+    if (Test-Path $fletZipVerFile) {
+        $rawZipVer = Get-Content -LiteralPath $fletZipVerFile -Raw -ErrorAction SilentlyContinue
+        if ($rawZipVer) {
+            $cachedZipVer = $rawZipVer.Trim()
+        }
     }
-    $fletVer = $fletVer.ToString().Trim()
+    if ($cachedZipVer -ne $fletVer) {
+        Write-Host "  Removendo flet-windows.zip desatualizado (cache='$cachedZipVer', flet_desktop='$fletVer')..." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $fletZipVenv -Force -ErrorAction SilentlyContinue
+    }
+}
+if (-not (Test-Path $fletZipVenv)) {
     $cacheClient = Join-Path $env:USERPROFILE ".flet\client\flet-desktop-full-$fletVer"
     if ((Test-Path $cacheClient) -and (Test-Path (Join-Path $cacheClient "flet\flet.exe"))) {
         Write-Host "  Compactando cache local $cacheClient" -ForegroundColor Gray
@@ -243,6 +257,9 @@ if (-not (Test-Path $fletZipVenv)) {
         $url = "https://github.com/flet-dev/flet/releases/download/v$fletVer/flet-windows.zip"
         Write-Host "  Baixando $url" -ForegroundColor Gray
         Invoke-WebRequest -Uri $url -OutFile $fletZipVenv
+    }
+    if (Test-Path $fletZipVenv) {
+        [System.IO.File]::WriteAllText($fletZipVerFile, $fletVer, (New-Object System.Text.UTF8Encoding($false)))
     }
 }
 if (-not (Test-Path $fletZipVenv)) {
@@ -334,7 +351,11 @@ $extraItems = @(
     "rich",
     "markdown_it",
     "mdurl",
-    "pygments"
+    "pygments",
+    "tiktoken",
+    "tiktoken_ext",
+    "regex",
+    "sentencepiece"
 )
 foreach ($item in $extraItems) {
     $src = Join-Path $venvSp $item

@@ -299,12 +299,6 @@ def _split_rest_by_columns(rest: str, full_line: str) -> Tuple[str, str]:
     return rest.strip(), ""
 
 
-def _looks_like_tipo_only_line(stripped: str, leading: int) -> bool:
-    if leading >= _TIPO_COL:
-        return True
-    return _looks_like_tipo_phrase(stripped) and leading >= 30
-
-
 def _looks_like_tipo_phrase(text: str) -> bool:
     low = text.lower().strip()
     phrases = (
@@ -468,10 +462,6 @@ def detect_doc_kind_from_text(text: str) -> Optional[str]:
         return "cnh"
     if "documento de identificação" in t or "carteira de identidade" in t:
         return "identidade"
-    if _looks_like_cct(t):
-        return "cct"
-    if _looks_like_act(t):
-        return "act"
     return None
 
 

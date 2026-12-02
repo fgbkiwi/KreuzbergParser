@@ -12,10 +12,15 @@ print()
 # Test 1: Python version
 print("✓ Verificando Python version...")
 py_version = sys.version_info
-if py_version.major >= 3 and py_version.minor >= 9:
+if py_version.major == 3 and py_version.minor == 12:
     print(f"  ✅ Python {py_version.major}.{py_version.minor}.{py_version.micro} OK")
+elif py_version.major == 3 and py_version.minor >= 12:
+    print(
+        f"  ⚠️  Python {py_version.major}.{py_version.minor}.{py_version.micro} "
+        "(recomendado: 3.12 para compatibilidade com wheels CUDA)"
+    )
 else:
-    print(f"  ❌ Python {py_version.major}.{py_version.minor} - Requer 3.9+")
+    print(f"  ❌ Python {py_version.major}.{py_version.minor} - Requer 3.12")
     sys.exit(1)
 
 # Test 2: Kreuzberg

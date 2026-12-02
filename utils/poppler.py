@@ -192,6 +192,17 @@ def _prepend_path(bin_dir: Path) -> None:
     os.environ["PATH"] = os.pathsep.join([bin_str, *parts]) if parts else bin_str
 
 
+def _safe_extract_zip(archive: zipfile.ZipFile, dest_dir: Path) -> None:
+    dest_root = dest_dir.resolve()
+    for info in archive.infolist():
+        target = (dest_root / info.filename).resolve()
+        if target != dest_root and dest_root not in target.parents:
+            raise zipfile.BadZipFile(
+                f"Zip path traversal detected: {info.filename!r}"
+            )
+    archive.extractall(dest_root)
+
+
 def _download_windows_poppler(cache_dir: Path) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     zip_path = cache_dir / f"Release-{_WINDOWS_RELEASE}.zip"
@@ -207,8 +218,8 @@ def _download_windows_poppler(cache_dir: Path) -> None:
         tmp_path.replace(zip_path)
         logger.info("Extraindo Poppler em %s", cache_dir)
         with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(cache_dir)
-    except (urllib.error.URLError, OSError, zipfile.BadZipFile) as exc:
+            _safe_extract_zip(archive, cache_dir)
+    except (urllib.error.URLError, TimeoutError, OSError, zipfile.BadZipFile) as exc:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise RuntimeError(

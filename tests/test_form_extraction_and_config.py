@@ -1,0 +1,258 @@
+"""Tests for Config StrEnum, form template fast-exit, OCR fixes, cancellation, and Markdown."""
+from __future__ import annotations
+
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from config import Config, ProcessingMode
+from core.form_layout import Word, normalize_ocr_text
+from core.form_templates import (
+    ExtractionResult,
+    extract_with_template,
+    try_structured_extraction,
+)
+from core.kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
+from core.labor_forms import format_labor_document
+from core.markdown_converter import MarkdownConverter
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+class ConfigStrEnumTests(unittest.TestCase):
+    def test_processing_mode_formats_as_value(self):
+        self.assertEqual(str(ProcessingMode.GPU), "gpu")
+        self.assertEqual(f"{ProcessingMode.PADDLE_GPU}", "paddle_gpu")
+
+
+class FormExtractionTests(unittest.TestCase):
+    def test_extract_with_template_skips_ocr_words_for_non_template_kind(self):
+        with patch("core.form_templates.ocr_words") as ocr_words_mock:
+            res = extract_with_template(
+                PNG,
+                kind="cct",
+                ocr_text="CONVENÇÃO COLETIVA DE TRABALHO 2025/2026",
+            )
+        self.assertIsNotNone(res)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.reason, "unknown_kind")
+        ocr_words_mock.assert_not_called()
+
+    def test_normalize_ocr_text_preserves_rgs_accounts_and_acronyms(self):
+        sample = "RG 1.23456 Conta 1.23456 CER 123 CIC: 999 Valor R$ 4.70540"
+        normalized = normalize_ocr_text(sample)
+        self.assertIn("RG 1.23456", normalized)
+        self.assertIn("CER 123", normalized)
+        self.assertIn("CIC: 999", normalized)
+        self.assertIn("R$ 4.705,40", normalized)
+
+    def test_raw_ocr_details_off_by_default_and_opt_in(self):
+        recibo = "\n".join(
+            [
+                "001 Salário Base 3.000,00 0,00",
+                "002 INSS 0,00 300,00",
+                "Valor Líquido 2.700,00",
+            ]
+        )
+        default_md = format_labor_document(recibo, "recibo")
+        self.assertNotIn("<details><summary>Texto OCR completo</summary>", default_md)
+
+        opt_in_md = format_labor_document(
+            recibo, "recibo", include_raw_ocr_details=True
+        )
+        self.assertIn("<details><summary>Texto OCR completo</summary>", opt_in_md)
+
+    def test_try_structured_extraction_vlm_respects_details_flag(self):
+        with (
+            patch(
+                "core.form_templates.extract_with_template",
+                return_value=None,
+            ),
+            patch(
+                "core.vlm_ocr.parse_page_image",
+                return_value="# TRCT\n**01 CNPJ**: 00.000.000/0001-00",
+            ),
+        ):
+            res_default = try_structured_extraction(
+                PNG, kind="trct", ocr_text="raw", enable_vlm=True
+            )
+            res_with_details = try_structured_extraction(
+                PNG,
+                kind="trct",
+                ocr_text="raw",
+                enable_vlm=True,
+                include_raw_ocr_details=True,
+            )
+
+        self.assertNotIn("<details>", res_default.markdown)
+        self.assertIn("<details>", res_with_details.markdown)
+
+    def test_extract_with_template_uses_psm6_first_and_skips_psm11_when_ok(self):
+        calls = []
+        recibo_text = "\n".join(
+            [
+                "Recibo de Pagamento de Salário",
+                "Empregador: EMPRESA MODELO LTDA",
+                "CNPJ: 12.345.678/0001-90",
+                "Nome do Funcionário: FULANO DE TAL",
+                "0001 Salário Base 30,00 3.000,00 0,00",
+                "0002 Hora Extra 10,00 500,00 0,00",
+                "0003 INSS 0,00 300,00",
+                "Total Vencimentos 3.500,00",
+                "Total Descontos 300,00",
+                "Valor Líquido 3.200,00",
+            ]
+        )
+
+        def fake_ocr_words(_png, *, psms=(6, 11), **_kwargs):
+            calls.append(tuple(psms))
+            return [
+                Word(text=line, x=10, y=10 + i * 20, w=250, h=12, conf=90.0)
+                for i, line in enumerate(recibo_text.splitlines())
+            ]
+
+        with patch("core.form_templates.ocr_words", side_effect=fake_ocr_words):
+            res = extract_with_template(
+                PNG,
+                kind="recibo",
+                ocr_text=recibo_text,
+                min_fill_ratio=0.45,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertTrue(res.ok)
+        self.assertEqual(calls, [(6,)])
+
+    def test_extract_with_template_falls_back_to_psm11_when_psm6_insufficient(self):
+        calls = []
+
+        def fake_ocr_words(_png, *, psms=(6, 11), **_kwargs):
+            calls.append(tuple(psms))
+            if tuple(psms) == (6,):
+                return [Word(text="Recibo", x=10, y=10, w=60, h=12, conf=80.0)]
+            return [
+                Word(text="Empregador:", x=10, y=30, w=80, h=12, conf=85.0),
+                Word(text="EMPRESA LTDA", x=100, y=30, w=120, h=12, conf=85.0),
+                Word(text="CNPJ: 12.345.678/0001-90", x=10, y=50, w=160, h=12, conf=85.0),
+                Word(text="0001 Salário Base 30,00 3.000,00 0,00", x=10, y=70, w=250, h=12, conf=85.0),
+                Word(text="0002 Adicional 10,00 500,00 0,00", x=10, y=90, w=250, h=12, conf=85.0),
+                Word(text="0003 INSS 0,00 300,00", x=10, y=110, w=250, h=12, conf=85.0),
+                Word(text="Valor Líquido 3.200,00", x=10, y=130, w=180, h=12, conf=85.0),
+            ]
+
+        with patch("core.form_templates.ocr_words", side_effect=fake_ocr_words):
+            res = extract_with_template(
+                PNG,
+                kind="recibo",
+                ocr_text="",
+                min_fill_ratio=0.45,
+            )
+
+        self.assertEqual(calls, [(6,), (11,)])
+        self.assertIsNotNone(res)
+        self.assertTrue(res.ok)
+
+    def test_try_structured_extraction_uses_precomputed_template(self):
+        pre = ExtractionResult(
+            kind="recibo",
+            markdown="# Recibo\n**Valor Líquido**: 1.000,00",
+            source="template",
+            ok=True,
+            fill_ratio=0.8,
+        )
+        with patch("core.form_templates.extract_with_template") as extract_mock:
+            res = try_structured_extraction(
+                PNG,
+                kind="recibo",
+                ocr_text="raw",
+                precomputed_template=pre,
+            )
+        extract_mock.assert_not_called()
+        self.assertIs(res, pre)
+
+
+class VramAdaptiveBatchTests(unittest.TestCase):
+    def _gpu_engine(self, *, enable_vlm: bool, url: str = "http://127.0.0.1:11434/v1"):
+        engine = KreuzbergOCREngine.__new__(KreuzbergOCREngine)
+        engine.config = Config()
+        engine.mode = ProcessingMode.PADDLE_GPU
+        engine.mode_config = Config.get_mode_config(ProcessingMode.PADDLE_GPU)
+        engine.enable_vlm_fallback = enable_vlm
+        engine.vlm_base_url = url
+        return engine
+
+    def test_steps_down_when_local_vlm_shares_gpu(self):
+        engine = self._gpu_engine(enable_vlm=True)
+        with patch(
+            "core.kreuzberg_engine.gpu_detector.get_gpu_info",
+            return_value={"available": True, "vram_gb": 15.9, "vram_free_gb": 13.7},
+        ):
+            self.assertEqual(engine._adaptive_ocr_batch_size(), 4)
+            self.assertEqual(engine._adaptive_rec_batch_num(), 8)
+
+    def test_steps_down_further_when_free_vram_is_low(self):
+        engine = self._gpu_engine(enable_vlm=False, url="")
+        with patch(
+            "core.kreuzberg_engine.gpu_detector.get_gpu_info",
+            return_value={"available": True, "vram_gb": 15.9, "vram_free_gb": 3.5},
+        ):
+            self.assertEqual(engine._adaptive_ocr_batch_size(), 2)
+            self.assertEqual(engine._adaptive_rec_batch_num(), 4)
+
+    def test_uses_full_batch_when_no_local_vlm_and_plenty_free_vram(self):
+        engine = self._gpu_engine(enable_vlm=False, url="")
+        with patch(
+            "core.kreuzberg_engine.gpu_detector.get_gpu_info",
+            return_value={"available": True, "vram_gb": 15.9, "vram_free_gb": 13.5},
+        ):
+            self.assertEqual(engine._adaptive_ocr_batch_size(), 8)
+            self.assertEqual(engine._adaptive_rec_batch_num(), 16)
+
+
+class MarkdownAndCancellationTests(unittest.TestCase):
+    def test_markdown_converter_creates_parent_and_formats_mode(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "nested" / "dir" / "out.md"
+            converter = MarkdownConverter(Config())
+            converter.convert_to_markdown(
+                {
+                    "pages": [{"page": 1, "text": "Texto", "type": "native"}],
+                    "statistics": {"total_pages": 1, "total_words": 1, "total_characters": 5},
+                    "metadata": {
+                        "filename": "doc.pdf",
+                        "total_pages": 1,
+                        "mode": ProcessingMode.GPU,
+                        "backend": "rapidocr",
+                        "processing_time": 0.1,
+                    },
+                },
+                str(out),
+            )
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("- **Modo de processamento**: gpu", text)
+
+    def test_process_pdf_raises_when_cancel_event_is_set(self):
+        engine = KreuzbergOCREngine.__new__(KreuzbergOCREngine)
+        engine.config = Config()
+        engine.mode = ProcessingMode.CPU
+        engine.mode_config = Config.get_mode_config(ProcessingMode.CPU)
+        engine.enable_template_extraction = True
+        engine.enable_vlm_fallback = False
+        engine.vlm_base_url = ""
+        engine.vlm_model = ""
+        engine._layouts = {}
+        engine._gpu_oom_cpu_retries = 0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf = Path(tmpdir) / "dummy.pdf"
+            pdf.write_bytes(b"%PDF-1.4")
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(ProcessingCancelledError):
+                engine.process_pdf(pdf, cancel_event=cancel)
+
+
+if __name__ == "__main__":
+    unittest.main()

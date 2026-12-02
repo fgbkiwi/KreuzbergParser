@@ -336,17 +336,30 @@ def _gemini_processor():
 
 
 def _gemma_model_path() -> Optional[Path]:
+    env_override = (os.environ.get("KIWI_GEMMA_MODEL_PATH") or "").strip()
+    if env_override:
+        candidate = Path(env_override).expanduser()
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+
+    roots: list[Path] = []
     local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        return None
-    path = (
-        Path(local)
-        / "Kiwi-Splitter"
-        / "tokenizers"
-        / "gemma3_cleaned_262144_v2.spiece.model"
-    )
-    if path.is_file() and path.stat().st_size > 0:
-        return path
+    if local:
+        roots.append(Path(local))
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        roots.append(Path(xdg_data).expanduser())
+    roots.append(Path.home() / ".local" / "share")
+
+    for root in roots:
+        path = (
+            root
+            / "Kiwi-Splitter"
+            / "tokenizers"
+            / "gemma3_cleaned_262144_v2.spiece.model"
+        )
+        if path.is_file() and path.stat().st_size > 0:
+            return path
     return None
 
 

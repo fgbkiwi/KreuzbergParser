@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -69,9 +70,14 @@ def _download_languages(tessdata_dir: Path, languages: Iterable[str]) -> None:
         tmp = dest.with_suffix(".traineddata.partial")
         try:
             logger.info("Baixando %s...", url)
-            urllib.request.urlretrieve(url, tmp)
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "KreuzbergParser"},
+            )
+            with urllib.request.urlopen(request, timeout=120) as response, tmp.open("wb") as handle:
+                shutil.copyfileobj(response, handle)
             tmp.replace(dest)
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
             raise RuntimeError(

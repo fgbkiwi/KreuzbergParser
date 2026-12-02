@@ -2,7 +2,7 @@
 """Periodic, non-blocking dependency update advisory.
 
 Checks at most every N days (default 7) using logs/.last_dep_check.
-- Windows: ``scripts/check_dep_conflicts.py`` (no bash/WSL).
+- Windows: ``scripts/update_deps.ps1 -Check`` (falls back to ``scripts/check_dep_conflicts.py``).
 - Unix: ``scripts/update_deps.sh --check``.
 Never auto-upgrades. Safe to call from main.py:
 
@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MARKER = ROOT / "logs" / ".last_dep_check"
 DEFAULT_DAYS = 7
 UPDATE_SCRIPT = ROOT / "scripts" / "update_deps.sh"
+UPDATE_SCRIPT_PS1 = ROOT / "scripts" / "update_deps.ps1"
 CONFLICT_CHECKER = ROOT / "scripts" / "check_dep_conflicts.py"
 
 logger = logging.getLogger(__name__)
@@ -72,9 +74,10 @@ def run_dependency_check(
     *,
     timeout_s: float = 600.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the platform-appropriate dependency conflict check (read-only).
+    """Run the platform-appropriate dependency check (read-only).
 
-    Windows: ``python scripts/check_dep_conflicts.py`` (no bash/WSL).
+    Windows: ``scripts/update_deps.ps1 -Check`` via PowerShell, falling back to
+    ``python scripts/check_dep_conflicts.py`` if PowerShell is unavailable.
     Unix: ``bash scripts/update_deps.sh --check``.
     """
     kwargs: dict = (
@@ -83,10 +86,22 @@ def run_dependency_check(
         else {}
     )
     if sys.platform == "win32":
-        if not CONFLICT_CHECKER.is_file():
-            raise FileNotFoundError(f"missing {CONFLICT_CHECKER}")
-        py = _venv_python()
-        cmd = [py, str(CONFLICT_CHECKER), py]
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell")
+        if UPDATE_SCRIPT_PS1.is_file() and ps_exe:
+            cmd = [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(UPDATE_SCRIPT_PS1),
+                "-Check",
+            ]
+        else:
+            if not CONFLICT_CHECKER.is_file():
+                raise FileNotFoundError(f"missing {CONFLICT_CHECKER}")
+            py = _venv_python()
+            cmd = [py, str(CONFLICT_CHECKER), py]
     else:
         if not UPDATE_SCRIPT.is_file():
             raise FileNotFoundError(f"missing {UPDATE_SCRIPT}")
@@ -145,11 +160,18 @@ def _run_check_body(
     if rc == 0:
         log.info("Dependências: sem conflitos; pins atualizados.")
     elif rc == 2:
-        log.warning(
-            "Dependências: há pins mais novos disponíveis. "
-            "Revise com ./scripts/update_deps.sh --check e atualize com "
-            "./scripts/update_deps.sh (ver docs/DEPENDENCY_CONFLICTS.md)."
-        )
+        if sys.platform == "win32":
+            log.warning(
+                "Dependências: há atualizações disponíveis. "
+                "Revise com .\\scripts\\update_deps.ps1 -Check e atualize com "
+                ".\\scripts\\update_deps.ps1 -Sync (ver docs/DEPENDENCY_CONFLICTS.md)."
+            )
+        else:
+            log.warning(
+                "Dependências: há pins mais novos disponíveis. "
+                "Revise com ./scripts/update_deps.sh --check e atualize com "
+                "./scripts/update_deps.sh --sync (ver docs/DEPENDENCY_CONFLICTS.md)."
+            )
     elif rc == 1:
         hint = (
             ".\\scripts\\update_deps.ps1 -Check"

@@ -5,12 +5,16 @@
 # whose extras pull the CUDA 13 / cuDNN 9 nvidia-* wheels; there is no PyTorch.
 #
 # Usage:
-#   ./scripts/update_deps.sh                 # upgrade + write requirements.txt
-#   ./scripts/update_deps.sh --dry-run       # resolve only, do not write
-#   ./scripts/update_deps.sh --check         # resolve in temp, compare, do not write
-#   ./scripts/update_deps.sh --sync          # also install into .venv
-#   ./scripts/update_deps.sh --no-upgrade    # re-resolve without upgrading
-#   ./scripts/update_deps.sh --python 3.12   # target Python version
+#   ./scripts/update_deps.sh                         # upgrade, write requirements.txt & sync .venv
+#   ./scripts/update_deps.sh --no-sync               # write requirements.txt only (also --lock-only)
+#   ./scripts/update_deps.sh --sync                  # explicit alias for default sync behavior
+#   ./scripts/update_deps.sh --dry-run               # resolve only, do not write or sync
+#   ./scripts/update_deps.sh --check                 # resolve in temp, compare, do not write
+#   ./scripts/update_deps.sh --no-upgrade            # re-resolve/sync without upgrading
+#   ./scripts/update_deps.sh --rebuild-kreuzberg-gpu # rebuild local ort-dynamic wheel if needed
+#   ./scripts/update_deps.sh --nemotron              # also upgrade .venv-nemotron if present
+#   ./scripts/update_deps.sh --python 3.12           # target Python version
+#   ./scripts/update_deps.sh --in PATH --out PATH    # custom input/output files
 #
 # See docs/DEPENDENCY_CONFLICTS.md for conflict rules.
 set -euo pipefail
@@ -22,20 +26,42 @@ IN_FILE="${ROOT}/requirements.in"
 OUT_FILE="${ROOT}/requirements.txt"
 
 DO_UPGRADE=1
-DO_SYNC=0
+DO_SYNC=1
+EXPLICIT_SYNC=0
 DRY_RUN=0
 CHECK_ONLY=0
+REBUILD_KREUZBERG_GPU=0
+UPDATE_NEMOTRON=0
 PYTHON_VERSION=""
 CUSTOM_COMPILE_CMD="./scripts/update_deps.sh"
 
 TMP_DIR=""
 cleanup() {
-  [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]] && rm -rf "${TMP_DIR}"
+  if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+    rm -rf "${TMP_DIR}"
+  fi
 }
 trap cleanup EXIT
 
 usage() {
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+Update project dependencies with uv, resolving a conflict-free pin set.
+
+Usage:
+  ./scripts/update_deps.sh                         # upgrade, write requirements.txt & sync .venv
+  ./scripts/update_deps.sh --no-sync               # write requirements.txt only (also --lock-only)
+  ./scripts/update_deps.sh --sync                  # explicit alias for default sync behavior
+  ./scripts/update_deps.sh --dry-run               # resolve only, do not write or sync
+  ./scripts/update_deps.sh --check                 # resolve in temp, compare, do not write
+  ./scripts/update_deps.sh --no-upgrade            # re-resolve/sync without upgrading
+  ./scripts/update_deps.sh --rebuild-kreuzberg-gpu # rebuild local ort-dynamic wheel if version drifted
+  ./scripts/update_deps.sh --nemotron              # also upgrade .venv-nemotron if present
+  ./scripts/update_deps.sh --python 3.12           # target Python version
+  ./scripts/update_deps.sh --in PATH --out PATH    # custom input/output files
+  ./scripts/update_deps.sh -h | --help             # show this help
+
+See docs/DEPENDENCY_CONFLICTS.md for conflict rules.
+EOF
   exit "${1:-0}"
 }
 
@@ -49,20 +75,26 @@ require_uv() {
 }
 
 # Report conflicts in a requirements body and/or the active environment.
+# Optional 2nd arg: "pins-only" skips inspecting .venv (used before --sync cleans it).
 # Prints WARN/FAIL lines; returns 0 if clean, 1 if any FAIL.
 check_conflicts() {
   local req_file="$1"
-  python3 - "$req_file" "${ROOT}/.venv/bin/python" <<'PY'
+  local mode="${2:-full}"
+  local venv_py=""
+  if [[ "$mode" != "pins-only" ]]; then
+    venv_py="${ROOT}/.venv/bin/python"
+  fi
+  python3 - "$req_file" "$venv_py" <<'PY'
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 req_path = Path(sys.argv[1])
-venv_python = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+venv_python = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
 
 req_re = re.compile(
-    r"^(?P<name>[A-Za-z0-9_.-]+)\s*(?P<op>[<>=!~]=?|@)\s*(?P<ver>.+)$"
+    r"^(?P<name>[A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*(?P<op>[<>=!~]=?|@)\s*(?P<ver>.+)$"
 )
 # PaddleOCR roda exclusivamente pelo Kreuzberg nativo (wheel local ort-dynamic);
 # nenhum pacote Python do ecossistema Paddle deve existir no ambiente.
@@ -201,6 +233,8 @@ if len(opencv_present) > 1:
     )
 if "opencv-python" in opencv_present:
     emit("WARN", "opencv-python (GUI) present — prefer opencv-python-headless")
+if any(name.startswith("opencv-contrib") for name in opencv_present):
+    emit("WARN", "opencv-contrib-* present — prefer opencv-python-headless only")
 
 check_python_version(venv_python) if venv_python else None
 
@@ -215,8 +249,8 @@ sys.exit(0)
 PY
 }
 
-# Compare resolved pins with requirements.txt (and optionally installed).
-# Exit 0 if identical; 1 if drift (advisory for --check).
+# Compare resolved pins with requirements.txt.
+# Exit 0 if identical; 1 if drift.
 compare_resolved() {
   local resolved="$1"
   local current="$2"
@@ -226,7 +260,7 @@ import sys
 from pathlib import Path
 
 req_re = re.compile(
-    r"^(?P<name>[A-Za-z0-9_.-]+)\s*(?P<op>[<>=!~]=?|@)\s*(?P<ver>.+)$"
+    r"^(?P<name>[A-Za-z0-9_.-]+(?:\[[^\]]*\])?)\s*(?P<op>[<>=!~]=?|@)\s*(?P<ver>.+)$"
 )
 
 
@@ -241,7 +275,8 @@ def parse(path: Path) -> dict[str, str]:
         m = req_re.match(line)
         if not m:
             continue
-        key = m.group("name").lower().replace("_", "-")
+        raw_name = m.group("name").split("[", 1)[0]
+        key = raw_name.lower().replace("_", "-")
         pkgs[key] = m.group("ver").strip()
     return pkgs
 
@@ -275,14 +310,23 @@ sys.exit(1)
 PY
 }
 
+extract_pinned_version() {
+  local file="$1"
+  local pkg="$2"
+  grep -iE "^${pkg}(\[[^]]*\])?==" "$file" | head -n 1 | sed -E 's/^[^=]+==([^[:space:]#;]+).*/\1/' || true
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage 0 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    --sync) DO_SYNC=1; shift ;;
+    --sync) DO_SYNC=1; EXPLICIT_SYNC=1; shift ;;
+    --no-sync|--lock-only) DO_SYNC=0; shift ;;
     --no-upgrade) DO_UPGRADE=0; shift ;;
     --upgrade) DO_UPGRADE=1; shift ;;
+    --rebuild-kreuzberg-gpu) REBUILD_KREUZBERG_GPU=1; shift ;;
+    --nemotron) UPDATE_NEMOTRON=1; shift ;;
     --python)
       [[ $# -ge 2 ]] || die "--python requires a value"
       PYTHON_VERSION="$2"
@@ -305,7 +349,7 @@ done
 if [[ "$CHECK_ONLY" -eq 1 && "$DRY_RUN" -eq 1 ]]; then
   die "--check and --dry-run are mutually exclusive"
 fi
-if [[ "$CHECK_ONLY" -eq 1 && "$DO_SYNC" -eq 1 ]]; then
+if [[ "$CHECK_ONLY" -eq 1 && "$EXPLICIT_SYNC" -eq 1 ]]; then
   die "--check does not install; omit --sync"
 fi
 
@@ -345,7 +389,10 @@ fi
 
 UPGRADE_ARGS=()
 if [[ "$DO_UPGRADE" -eq 1 ]]; then
-  UPGRADE_ARGS+=(--upgrade)
+  UPGRADE_ARGS+=(--upgrade --refresh)
+elif [[ -f "$OUT_FILE" ]]; then
+  # Seed uv pip compile with existing pins so --no-upgrade preserves them.
+  cp "$OUT_FILE" "$FINAL_OUT"
 fi
 
 echo "==> Resolving dependencies with uv"
@@ -410,14 +457,52 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "==> Dry run (not writing $OUT_FILE)"
   echo
   show_direct "$FINAL_OUT"
+  if [[ -f "$OUT_FILE" ]]; then
+    echo
+    compare_resolved "$FINAL_OUT" "$OUT_FILE" || true
+  fi
   exit 0
 fi
 
+if [[ -f "$OUT_FILE" ]]; then
+  compare_resolved "$FINAL_OUT" "$OUT_FILE" || true
+fi
 cp "$FINAL_OUT" "$OUT_FILE"
 echo "==> Wrote conflict-free pins to $OUT_FILE"
 show_direct "$OUT_FILE"
 
 if [[ "$DO_SYNC" -eq 1 ]]; then
+  check_conflicts "$OUT_FILE" "pins-only" || {
+    echo "==> Conflict check FAILED for $OUT_FILE"
+    echo "    See docs/DEPENDENCY_CONFLICTS.md"
+    exit 1
+  }
+else
+  check_conflicts "$OUT_FILE" || {
+    echo "==> Conflict check FAILED"
+    echo "    See docs/DEPENDENCY_CONFLICTS.md"
+    exit 1
+  }
+fi
+
+RESOLVED_KREUZBERG_VER="$(extract_pinned_version "$OUT_FILE" "kreuzberg")"
+
+if [[ "$DO_SYNC" -eq 1 ]]; then
+  if [[ ! -x "${ROOT}/.venv/bin/python" ]]; then
+    TARGET_VENV_PY="${PYTHON_VERSION:-3.12}"
+    echo "==> Creating .venv with Python ${TARGET_VENV_PY}"
+    uv venv "${ROOT}/.venv" --python "$TARGET_VENV_PY"
+  fi
+  COMPANIONS=()
+  if [[ -x "${ROOT}/.venv/bin/python" ]]; then
+    FROZEN_LIST="$(uv pip freeze --python "${ROOT}/.venv/bin/python" 2>/dev/null || true)"
+    for cpkg in pytest pip setuptools wheel; do
+      if echo "$FROZEN_LIST" | grep -qiE "^${cpkg}=="; then
+        COMPANIONS+=("$cpkg")
+      fi
+    done
+  fi
+
   echo "==> Syncing environment from $OUT_FILE"
   SYNC_ARGS=(pip sync "$OUT_FILE" --quiet)
   if [[ -x "${ROOT}/.venv/bin/python" ]]; then
@@ -438,18 +523,92 @@ if [[ "$DO_SYNC" -eq 1 ]]; then
       --reinstall --no-deps "$CV2_PIN"
   fi
 
+  # Reinstall/upgrade preserved dev/tooling packages constrained by requirements.txt.
+  if [[ -x "${ROOT}/.venv/bin/python" && "${#COMPANIONS[@]}" -gt 0 ]]; then
+    echo "==> Refreshing companion packages: ${COMPANIONS[*]}"
+    if ! uv pip install --quiet --python "${ROOT}/.venv/bin/python" \
+        -c "$OUT_FILE" "${UPGRADE_ARGS[@]}" "${COMPANIONS[@]}" 2>/dev/null; then
+      for cpkg in "${COMPANIONS[@]}"; do
+        if ! uv pip install --quiet --python "${ROOT}/.venv/bin/python" \
+            -c "$OUT_FILE" "${UPGRADE_ARGS[@]}" "$cpkg"; then
+          echo "WARN: could not install/upgrade companion package '$cpkg' under requirements.txt constraints" >&2
+        fi
+      done
+    fi
+  fi
+
   # PaddleOCR GPU: o sync instala o kreuzberg do PyPI (ONNX Runtime só-CPU).
   # Reinstala por cima o wheel local ort-dynamic, que honra ORT_DYLIB_PATH e
   # habilita CUDA no PaddleOCR nativo (ver scripts/build_kreuzberg_gpu.sh).
-  GPU_WHEEL="$(ls -1 "${ROOT}"/vendor/wheels/kreuzberg-*.whl 2>/dev/null | sort | tail -n 1 || true)"
+  EXACT_WHEEL=""
+  if [[ -n "$RESOLVED_KREUZBERG_VER" ]]; then
+    EXACT_WHEEL="$(ls -1 "${ROOT}"/vendor/wheels/kreuzberg-"${RESOLVED_KREUZBERG_VER}"-*.whl 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+  if [[ "$REBUILD_KREUZBERG_GPU" -eq 1 && -z "$EXACT_WHEEL" && -n "$RESOLVED_KREUZBERG_VER" ]]; then
+    echo "==> Rebuilding local Kreuzberg GPU wheel for v${RESOLVED_KREUZBERG_VER}"
+    "${ROOT}/scripts/build_kreuzberg_gpu.sh" --tag "v${RESOLVED_KREUZBERG_VER}" --no-install
+    EXACT_WHEEL="$(ls -1 "${ROOT}"/vendor/wheels/kreuzberg-"${RESOLVED_KREUZBERG_VER}"-*.whl 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+
+  GPU_WHEEL="$EXACT_WHEEL"
+  if [[ -z "$GPU_WHEEL" ]]; then
+    GPU_WHEEL="$(ls -1 "${ROOT}"/vendor/wheels/kreuzberg-*.whl 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+
   if [[ -n "$GPU_WHEEL" ]]; then
-    echo "==> Reinstalando wheel GPU local do Kreuzberg: ${GPU_WHEEL##*/}"
+    WHEEL_BASENAME="${GPU_WHEEL##*/}"
+    WHEEL_VER="$(echo "$WHEEL_BASENAME" | sed -E 's/^kreuzberg-([^-]+)-.*/\1/')"
+    if [[ -n "$RESOLVED_KREUZBERG_VER" && "$WHEEL_VER" != "$RESOLVED_KREUZBERG_VER" ]]; then
+      echo "WARN: local wheel ${WHEEL_BASENAME} (${WHEEL_VER}) differs from resolved kreuzberg==${RESOLVED_KREUZBERG_VER}." >&2
+      echo "      Reinstalling the local wheel will pin kreuzberg to ${WHEEL_VER} instead of ${RESOLVED_KREUZBERG_VER}." >&2
+      echo "      Rebuild with: ./scripts/build_kreuzberg_gpu.sh  (or re-run with --rebuild-kreuzberg-gpu)" >&2
+    fi
+    echo "==> Reinstalando wheel GPU local do Kreuzberg: ${WHEEL_BASENAME}"
     uv pip install --quiet --python "${ROOT}/.venv/bin/python" \
       --force-reinstall --no-deps "$GPU_WHEEL"
   else
     echo "WARN: vendor/wheels/kreuzberg-*.whl não encontrado."
     echo "      O kreuzberg do PyPI NÃO roda PaddleOCR em CUDA."
     echo "      Gere o wheel GPU com: ./scripts/build_kreuzberg_gpu.sh"
+  fi
+
+  check_conflicts "$OUT_FILE" || {
+    echo "==> Post-sync conflict check FAILED"
+    echo "    See docs/DEPENDENCY_CONFLICTS.md"
+    exit 1
+  }
+
+  if [[ -x "${ROOT}/.venv/bin/python" && -f "${ROOT}/scripts/check_dep_conflicts.py" ]]; then
+    "${ROOT}/.venv/bin/python" "${ROOT}/scripts/check_dep_conflicts.py" "${ROOT}/.venv/bin/python" || {
+      echo "==> check_dep_conflicts.py FAILED"
+      echo "    See docs/DEPENDENCY_CONFLICTS.md"
+      exit 1
+    }
+  fi
+
+  if [[ -x "${ROOT}/.venv/bin/python" ]]; then
+    OUTDATED_OUT="$(uv pip list --outdated --python "${ROOT}/.venv/bin/python" 2>/dev/null || true)"
+    if [[ -n "$OUTDATED_OUT" ]]; then
+      echo "==> Remaining outdated packages (note intentional caps in requirements.in, e.g. opencv-python-headless<5, flet<2):"
+      echo "$OUTDATED_OUT"
+    fi
+  fi
+elif [[ "$REBUILD_KREUZBERG_GPU" -eq 1 && -n "$RESOLVED_KREUZBERG_VER" ]]; then
+  EXACT_WHEEL="$(ls -1 "${ROOT}"/vendor/wheels/kreuzberg-"${RESOLVED_KREUZBERG_VER}"-*.whl 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -z "$EXACT_WHEEL" ]]; then
+    echo "==> Rebuilding local Kreuzberg GPU wheel for v${RESOLVED_KREUZBERG_VER}"
+    "${ROOT}/scripts/build_kreuzberg_gpu.sh" --tag "v${RESOLVED_KREUZBERG_VER}" --no-install
+  else
+    echo "==> Local Kreuzberg GPU wheel already matches ${RESOLVED_KREUZBERG_VER}: ${EXACT_WHEEL##*/}"
+  fi
+fi
+
+if [[ "$UPDATE_NEMOTRON" -eq 1 ]]; then
+  if [[ -d "${ROOT}/.venv-nemotron" ]]; then
+    echo "==> Updating .venv-nemotron"
+    "${ROOT}/scripts/setup_nemotron_venv.sh" --upgrade
+  else
+    echo "WARN: .venv-nemotron not found; skipping Nemotron update (run ./scripts/setup_nemotron_venv.sh to create it)" >&2
   fi
 fi
 

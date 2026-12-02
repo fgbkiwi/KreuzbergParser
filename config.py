@@ -5,10 +5,10 @@ Simplified configuration using Kreuzberg
 import os
 import sys
 from pathlib import Path
-from enum import Enum
+from enum import StrEnum
 
 
-class ProcessingMode(str, Enum):
+class ProcessingMode(StrEnum):
     """Processing modes optimized for different hardware"""
     GPU = "gpu"
     CPU = "cpu"
@@ -224,11 +224,17 @@ class Config:
     MIN_VRAM_VLM_GB = float(os.environ.get("MIN_VRAM_VLM_GB", "8"))
     GPU_BATCH_VRAM_GB = 8  # Full page batch when VRAM is at least this
     GPU_HIGH_VRAM_GB = 12  # Use full rec_batch_num (16) at or above this
+    # Single-GPU systems (no iGPU) share VRAM with monitors + local 8B VLM (~9 GB).
+    VLM_COEXIST_USED_FLOOR_GB = float(os.environ.get("VLM_COEXIST_USED_FLOOR_GB", "9.0"))
 
     # ===== STRUCTURED FORM EXTRACTION (LlamaParse-style) =====
     # Deterministic Tesseract-TSV + geometry templates for TRCT / ficha / recibo / FGTS.
     ENABLE_TEMPLATE_EXTRACTION = True
     TEMPLATE_MIN_FILL_RATIO = 0.45
+    # Parallel CPU Tesseract workers for batched template pages (0 = auto).
+    TEMPLATE_WORKERS = int(os.environ.get("TEMPLATE_WORKERS", "0"))
+    # Append full raw OCR text inside <details> on structured forms (off to save tokens).
+    INCLUDE_RAW_OCR_DETAILS = False
     # VLM: form fallback + photograph description when OCR finds no text.
     ENABLE_VLM_FALLBACK = True
     # When VLM is on and supports free-form caption (Qwen/Ollama), describe
@@ -244,6 +250,11 @@ class Config:
     VLM_MODEL = os.environ.get("VLM_MODEL", "qwen3-vl:8b-instruct")
     VLM_API_KEY = os.environ.get("VLM_API_KEY", os.environ.get("NVIDIA_API_KEY", ""))
     VLM_TIMEOUT_S = float(os.environ.get("VLM_TIMEOUT_S", "90"))
+    VLM_DESCRIBE_MAX_SIDE = int(os.environ.get("VLM_DESCRIBE_MAX_SIDE", "1024"))
+    VLM_PARSE_MAX_SIDE = int(os.environ.get("VLM_PARSE_MAX_SIDE", "1600"))
+    OLLAMA_DESCRIBE_NUM_CTX = int(os.environ.get("OLLAMA_DESCRIBE_NUM_CTX", "4096"))
+    OLLAMA_PARSE_NUM_CTX = int(os.environ.get("OLLAMA_PARSE_NUM_CTX", "8192"))
+    OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "2m")
     VLM_PRESETS = {
         "off": {
             "label": "Desligado (só templates)",
@@ -398,12 +409,14 @@ class Config:
     
     # ===== UI SETTINGS =====
     WINDOW_WIDTH = 1140
+    WINDOW_MIN_WIDTH = 920
     WINDOW_HEIGHT = 800
     WINDOW_MIN_HEIGHT = 680
     MODE_OPTIONS_PANEL_HEIGHT = 160
     LOG_STATS_PANEL_HEIGHT = 165
     WINDOW_TITLE = "Kiwi Down (Powered by Kreuzberg)"
     THEME_MODE = "light"
+    USER_SETTINGS_FILE = BASE_DIR / "user_settings.json"
     
     @classmethod
     def ensure_directories(cls):

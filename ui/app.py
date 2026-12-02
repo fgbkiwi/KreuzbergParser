@@ -4,6 +4,7 @@ Simplified with Kreuzberg integration
 """
 import asyncio
 import flet as ft
+import json
 from pathlib import Path
 import logging
 import os
@@ -22,16 +23,17 @@ from config import (
 )
 from utils.gpu_detector import gpu_detector
 from utils.flet_ui import is_on_session_loop, session_loop
-from utils.logger import detach_process_log_file, log_visible_alert
+from utils.logger import detach_process_log_file
 from utils.sleep_inhibitor import SleepInhibitor
 from utils.ollama_runtime import (
     install_hint_windows,
     is_ollama_preset,
+    is_server_up,
     probe_model,
     pull_model,
     try_start_server,
 )
-from core.kreuzberg_engine import KreuzbergOCREngine
+from core.kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
 from core.markdown_converter import MarkdownConverter
 from utils.token_count import (
     CONTEXT_TOKEN_LIMIT,
@@ -248,7 +250,9 @@ class OCRApp:
         self.pdf_queue: list[str] = []
         self.output_folder = None
         self.selected_mode = self._default_processing_mode()
+        self._saved_vlm_backend: str | None = None
         self.is_processing = False
+        self._cancel_event = threading.Event()
         self._queue_index = 0
         self._queue_total = 0
         self._log_entries: list[tuple[str, str | None]] = []
@@ -262,8 +266,67 @@ class OCRApp:
         self._ollama_pulling = False
         self._ollama_status_code: str | None = None
 
+        self._load_user_settings()
+
         # Setup UI
         self.setup_ui()
+
+    def _settings_path(self) -> Path:
+        return Path(
+            getattr(self.config, "USER_SETTINGS_FILE", self.config.BASE_DIR / "user_settings.json")
+        )
+
+    def _load_user_settings(self) -> None:
+        path = self._settings_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.debug("Ignoring unreadable user settings at %s", path)
+            return
+        if not isinstance(data, dict):
+            return
+
+        raw_mode = data.get("mode")
+        if raw_mode:
+            try:
+                candidate = ProcessingMode(str(raw_mode))
+                if self._mode_is_available(candidate):
+                    self.selected_mode = candidate
+            except ValueError:
+                pass
+
+        raw_vlm = data.get("vlm_backend")
+        if isinstance(raw_vlm, str) and raw_vlm:
+            self._saved_vlm_backend = raw_vlm
+
+        raw_out = data.get("output_folder")
+        if isinstance(raw_out, str) and raw_out.strip():
+            out_path = Path(raw_out)
+            if out_path.is_dir():
+                self.output_folder = str(out_path)
+
+    def _save_user_settings(self) -> None:
+        path = self._settings_path()
+        vlm_val = None
+        if hasattr(self, "vlm_dropdown") and self.vlm_dropdown is not None:
+            vlm_val = self.vlm_dropdown.value
+        elif self._saved_vlm_backend is not None:
+            vlm_val = self._saved_vlm_backend
+        payload = {
+            "mode": str(self.selected_mode),
+            "vlm_backend": vlm_val,
+            "output_folder": self.output_folder,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            logger.debug("Could not persist user settings to %s", path, exc_info=True)
 
     def _default_processing_mode(self) -> ProcessingMode:
         """Prefer RapidOCR GPU when suitable; never pick unavailable modes."""
@@ -303,7 +366,7 @@ class OCRApp:
         self.page.title = self.config.WINDOW_TITLE
         self.page.window.width = self.config.WINDOW_WIDTH
         self.page.window.height = self.config.WINDOW_HEIGHT
-        self.page.window.min_width = self.config.WINDOW_WIDTH
+        self.page.window.min_width = getattr(self.config, "WINDOW_MIN_WIDTH", 920)
         self.page.window.min_height = self.config.WINDOW_MIN_HEIGHT
         self.page.padding = 0
         _apply_window_icon(self.page)
@@ -332,6 +395,7 @@ class OCRApp:
 
         self.output_folder_field = ft.TextField(
             label="Pasta de Destino",
+            value=self.output_folder or "",
             read_only=True,
             expand=True,
             border=ft.OutlineInputBorder(
@@ -403,7 +467,8 @@ class OCRApp:
             local_gpu_ok=bool(self.vlm_gpu_ok)
         )
         vlm_default = self.config.resolve_vlm_backend_for_hardware(
-            local_gpu_ok=bool(self.vlm_gpu_ok)
+            self._saved_vlm_backend,
+            local_gpu_ok=bool(self.vlm_gpu_ok),
         )
         if vlm_default not in vlm_presets:
             vlm_default = "off"
@@ -477,6 +542,15 @@ class OCRApp:
                 bgcolor=ft.Colors.BLUE_700,
                 color=ft.Colors.WHITE,
             ),
+        )
+
+        self.cancel_button = ft.OutlinedButton(
+            "Cancelar",
+            icon=ft.Icons.STOP,
+            visible=False,
+            disabled=True,
+            on_click=self.on_cancel_clicked,
+            height=50,
         )
 
         self.save_log_button = ft.Button(
@@ -695,6 +769,7 @@ class OCRApp:
                                     spacing=4,
                                     expand=True,
                                 ),
+                                self.cancel_button,
                                 self.process_button,
                             ],
                             alignment=ft.MainAxisAlignment.END,
@@ -804,9 +879,10 @@ class OCRApp:
             added += 1
 
         if added:
-            if first_added_dir:
+            if first_added_dir and not self.output_folder:
                 self.output_folder = first_added_dir
                 self.output_folder_field.value = self.output_folder
+                self._save_user_settings()
                 self._update_process_button()
             self._refresh_queue_list()
             self._patch_page()
@@ -833,6 +909,7 @@ class OCRApp:
         if path:
             self.output_folder = path
             self.output_folder_field.value = self.output_folder
+            self._save_user_settings()
             self._update_process_button()
             self._patch_page()
 
@@ -866,6 +943,7 @@ class OCRApp:
         if key != (self.vlm_dropdown.value or ""):
             self.vlm_dropdown.value = key
             self._patch_page()
+        self._save_user_settings()
         preset = self.config.vlm_preset(key)
         if preset["key"] == "off":
             self._refresh_ollama_setup_ui(log_status=False)
@@ -995,15 +1073,31 @@ class OCRApp:
             return
 
         if status.code == "server_down":
+            self.vlm_setup_button.disabled = True
+            self.vlm_setup_button.text = "Iniciando…"
+            self._patch_page(self.vlm_setup_button)
             self.log_message("Tentando iniciar o serviço Ollama…", ft.Colors.BLUE_700)
-            if try_start_server(binary=status.binary):
-                time.sleep(1.5)
-                self._refresh_ollama_setup_ui(log_status=True)
-            else:
-                self.log_message(
-                    "Não foi possível iniciar o Ollama. Abra o app Ollama manualmente.",
-                    ft.Colors.RED,
+            base_url = self.config.vlm_preset(key).get("base_url")
+
+            def _start_worker():
+                ok = try_start_server(binary=status.binary)
+                if ok:
+                    for _ in range(10):
+                        if is_server_up(base_url=base_url, timeout_s=1.0):
+                            break
+                        time.sleep(0.3)
+                else:
+                    self.log_message(
+                        "Não foi possível iniciar o Ollama. Abra o app Ollama manualmente.",
+                        ft.Colors.RED,
+                    )
+                self._loop.call_soon_threadsafe(
+                    lambda: self._refresh_ollama_setup_ui(log_status=ok)
                 )
+
+            threading.Thread(
+                target=_start_worker, daemon=True, name="ollama-start"
+            ).start()
             return
 
         if status.code != "model_missing":
@@ -1064,6 +1158,7 @@ class OCRApp:
             self.selected_mode = fallback
             self.mode_radio.value = fallback.value
 
+        self._save_user_settings()
         self._patch_page()
 
     def _update_process_button(self):
@@ -1114,7 +1209,9 @@ class OCRApp:
         if page_type == "native":
             return f"nativa{subtype_bit} ({library}, {device}{dur})"
         if page_type == "hybrid":
-            n_img = len(page_data.get("images") or [])
+            n_img = page_data.get(
+                "figures_count", len(page_data.get("images") or [])
+            )
             return (
                 f"híbrida{subtype_bit} ({library}, {device}, "
                 f"{n_img} img{desc_bit}{dur})"
@@ -1138,6 +1235,18 @@ class OCRApp:
         if self._queue_total <= 0:
             return ""
         return f"PDF {self._queue_index}/{self._queue_total}"
+
+    def on_cancel_clicked(self, e):
+        if not self.is_processing:
+            return
+        self._cancel_event.set()
+        self.cancel_button.disabled = True
+        self.cancel_button.text = "Cancelando…"
+        self._patch_page(self.cancel_button)
+        self.log_message(
+            "⏹️ Cancelamento solicitado — aguardando conclusão da página atual...",
+            ft.Colors.ORANGE,
+        )
 
     def on_process_clicked(self, e):
         if self.is_processing:
@@ -1189,8 +1298,12 @@ class OCRApp:
                 )
                 self._refresh_ollama_setup_ui(log_status=False)
 
+        self._cancel_event.clear()
         self.is_processing = True
         self.process_button.disabled = True
+        self.cancel_button.visible = True
+        self.cancel_button.disabled = False
+        self.cancel_button.text = "Cancelar"
         self.clear_queue_button.disabled = True
         self._refresh_queue_list()
         # Snapshot Flet control values on the session thread. Reading them
@@ -1216,20 +1329,28 @@ class OCRApp:
         with SleepInhibitor():
             self._process_queue()
 
+    def _finish_queue_ui_on_loop(self) -> None:
+        self.is_processing = False
+        self._queue_index = 0
+        self._queue_total = 0
+        self.cancel_button.visible = False
+        self.cancel_button.disabled = True
+        self.cancel_button.text = "Cancelar"
+        self._refresh_queue_list()
+        self._flush_ui_on_loop(True)
+
     def _process_queue(self):
         queue = list(self.pdf_queue)
         output_folder = self.output_folder
         if not queue or not output_folder:
             self.log_message("❌ Fila ou pasta de destino inválidos", ft.Colors.RED)
-            self.is_processing = False
-            self._update_process_button()
-            self.clear_queue_button.disabled = not self.pdf_queue
-            self._patch_page()
+            self._loop.call_soon_threadsafe(self._finish_queue_ui_on_loop)
             return
 
         self._queue_total = len(queue)
         ok_count = 0
         fail_count = 0
+        cancelled = False
         batch_start = time.time()
         engine = None
         self._token_summaries = []
@@ -1256,14 +1377,11 @@ class OCRApp:
 
         try:
             engine = KreuzbergOCREngine(self.selected_mode, self.config)
-            if engine._paddle_gpu_fallback_text():
-                self.log_message(
-                    "⚠️ Kreuzberg nativo recusou CUDA — OCR via PaddleOCR "
-                    "oficial na GPU (não é CPU). Detalhes no final do log.",
-                    ft.Colors.ORANGE_900,
-                )
 
             for index, pdf_path in enumerate(queue):
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
                 self._queue_index = index + 1
                 name = Path(pdf_path).name
                 sep = "=" * 60
@@ -1293,15 +1411,19 @@ class OCRApp:
                         queue_index=index,
                     )
                     ok_count += 1
+                except ProcessingCancelledError:
+                    cancelled = True
+                    self.log_message(
+                        f"⏹️ Processamento cancelado em {name}.",
+                        ft.Colors.ORANGE,
+                    )
+                    break
                 except Exception as exc:
                     fail_count += 1
                     logger.exception("Error processing PDF in batch: %s", pdf_path)
                     self.log_message(
                         f"❌ Erro em {name}: {exc}",
                         ft.Colors.RED,
-                    )
-                    self._emit_paddle_gpu_fallback_alert(
-                        engine._paddle_gpu_fallback_text()
                     )
                 finally:
                     detach_process_log_file()
@@ -1312,11 +1434,18 @@ class OCRApp:
             self.update_progress(0, "Falha ao iniciar o motor OCR")
         finally:
             batch_time = time.time() - batch_start
-            self.log_message(
-                f"\n🏁 Fila concluída em {batch_time:.2f}s — "
-                f"ok={ok_count} falha={fail_count} total={self._queue_total}",
-                ft.Colors.GREEN if fail_count == 0 else ft.Colors.ORANGE,
-            )
+            if cancelled:
+                self.log_message(
+                    f"\n⏹️ Fila cancelada após {batch_time:.2f}s — "
+                    f"ok={ok_count} falha={fail_count} total={self._queue_total}",
+                    ft.Colors.ORANGE,
+                )
+            else:
+                self.log_message(
+                    f"\n🏁 Fila concluída em {batch_time:.2f}s — "
+                    f"ok={ok_count} falha={fail_count} total={self._queue_total}",
+                    ft.Colors.GREEN if fail_count == 0 else ft.Colors.ORANGE,
+                )
             summary = (
                 f"📊 Resumo da fila:\n"
                 f"   • Total: {self._queue_total}\n"
@@ -1329,7 +1458,9 @@ class OCRApp:
                     f"   • {line}" for line in self._token_summaries
                 )
             self.update_stats(summary)
-            if fail_count == 0:
+            if cancelled:
+                self.update_progress(0.0, "⏹️ Fila cancelada pelo usuário")
+            elif fail_count == 0:
                 self.update_progress(1.0, "✅ Fila concluída!")
             else:
                 self.update_progress(
@@ -1337,11 +1468,7 @@ class OCRApp:
                     f"⚠️ Fila concluída com {fail_count} falha(s)",
                 )
 
-            self.is_processing = False
-            self._queue_index = 0
-            self._queue_total = 0
-            self._refresh_queue_list()
-            self._schedule_ui_flush(force=True)
+            self._loop.call_soon_threadsafe(self._finish_queue_ui_on_loop)
 
     def process_one_pdf(
         self,
@@ -1414,15 +1541,18 @@ class OCRApp:
         result = engine.process_pdf(
             pdf_path,
             progress_callback=on_page_progress,
-            images_output_dir=images_dir,
+            images_output_dir=images_dir if self.config.EMBED_IMAGES_IN_MD else None,
             enable_vlm=enable_vlm,
             vlm_backend=vlm_backend,
             retarget_session=retarget_session,
+            cancel_event=self._cancel_event,
         )
 
         self.log_message("📝 Gerando arquivo Markdown...")
         converter = MarkdownConverter(self.config)
-        run_suffix = self._get_run_suffix()
+        run_suffix = (
+            result.get("metadata", {}).get("run_suffix") or self._get_run_suffix()
+        )
         # Windows não permite ':' em nomes de arquivo; HH:MM:SS → HH-MM-SS.
         dt_suffix = time.strftime("%Y-%m-%d_%H-%M-%S")
         output_filename = f"{Path(pdf_path).stem}_ocr_{run_suffix}_{dt_suffix}.md"
@@ -1472,26 +1602,6 @@ class OCRApp:
         self.update_progress(
             (queue_index + 1) / total_pdfs,
             f"{queue_label}: {name} — concluído",
-        )
-
-        self._emit_paddle_gpu_fallback_alert(
-            result.get("metadata", {}).get("paddle_gpu_fallback_alert"),
-            audit_log=audit_log,
-        )
-
-    def _emit_paddle_gpu_fallback_alert(self, alert, *, audit_log=None) -> None:
-        if not alert:
-            return
-        border = "!" * 78
-        self.log_message(f"\n{border}\n{alert}\n{border}", ft.Colors.ORANGE_900)
-        if audit_log:
-            self.log_message(
-                f"Traceback completo do probe nativo: {audit_log}",
-                ft.Colors.ORANGE_900,
-            )
-        log_visible_alert(
-            logger,
-            ["[fim da sessão]"] + str(alert).splitlines(),
         )
 
     def _report_markdown_tokens(
@@ -1648,6 +1758,8 @@ class OCRApp:
                     if c is not None
                 ]
             )
+            if hasattr(self, "cancel_button") and self.cancel_button is not None:
+                controls.append(self.cancel_button)
 
         self._patch_page(*controls)
 
@@ -1743,6 +1855,9 @@ async def _show_splash(page: ft.Page, duration_s: float = _SPLASH_DURATION_S) ->
         )
     )
     page.update()
+    page.window.visible = True
+    page.window.focused = True
+    page.update()
     await asyncio.sleep(duration_s)
     page.controls.clear()
     page.update()
@@ -1783,7 +1898,7 @@ def run_app():
         _apply_window_icon(page)
         page.window.width = Config.WINDOW_WIDTH
         page.window.height = Config.WINDOW_HEIGHT
-        page.window.min_width = Config.WINDOW_WIDTH
+        page.window.min_width = getattr(Config, "WINDOW_MIN_WIDTH", 920)
         page.window.min_height = Config.WINDOW_MIN_HEIGHT
         page.padding = 0
         page.window.visible = False

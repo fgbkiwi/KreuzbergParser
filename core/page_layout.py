@@ -6,10 +6,12 @@ footer banners by position on the page.
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 import subprocess
 import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -30,7 +32,13 @@ _TEXT_RE = re.compile(
 )
 _TAG_RE = re.compile(r"<[^>]+>")
 
-_layout_cache: Dict[str, Dict[int, "PageLayout"]] = {}
+_MAX_LAYOUT_CACHE_ENTRIES = 8
+_layout_cache: OrderedDict[Tuple[str, int, int], Dict[int, "PageLayout"]] = OrderedDict()
+
+
+def clear_layout_cache() -> None:
+    """Clear the cached pdftohtml layouts."""
+    _layout_cache.clear()
 
 
 @dataclass
@@ -72,16 +80,7 @@ def _float_attr(attrs: Dict[str, str], *keys: str, default: float = 0.0) -> floa
 
 
 def _decode_xml_text(raw: str) -> str:
-    text = _TAG_RE.sub("", raw or "")
-    text = (
-        text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", '"')
-        .replace("&apos;", "'")
-        .replace("&#160;", " ")
-        .replace("&nbsp;", " ")
-    )
+    text = html.unescape(_TAG_RE.sub("", raw or "")).replace("\u00a0", " ")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -134,18 +133,37 @@ def _parse_pdftohtml_xml(xml_text: str) -> Dict[int, PageLayout]:
     return pages
 
 
+def _layout_cache_key(pdf_path: Path) -> Tuple[str, int, int]:
+    resolved = str(pdf_path.resolve())
+    try:
+        st = pdf_path.stat()
+        return resolved, int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return resolved, 0, 0
+
+
+def _store_layout_cache(
+    cache_key: Tuple[str, int, int], pages: Dict[int, PageLayout]
+) -> None:
+    _layout_cache[cache_key] = pages
+    _layout_cache.move_to_end(cache_key)
+    while len(_layout_cache) > _MAX_LAYOUT_CACHE_ENTRIES:
+        _layout_cache.popitem(last=False)
+
+
 def load_pdf_layouts(pdf_path: str | Path) -> Dict[int, PageLayout]:
-    """Parse pdftohtml -xml for the whole PDF (cached per path)."""
+    """Parse pdftohtml -xml for the whole PDF (bounded LRU cache)."""
     pdf_path = Path(pdf_path)
-    cache_key = str(pdf_path.resolve())
+    cache_key = _layout_cache_key(pdf_path)
     cached = _layout_cache.get(cache_key)
     if cached is not None:
+        _layout_cache.move_to_end(cache_key)
         return cached
 
     pdftohtml = poppler_tool("pdftohtml")
     if pdftohtml is None:
         logger.debug("pdftohtml not available; hybrid layout merge disabled")
-        _layout_cache[cache_key] = {}
+        _store_layout_cache(cache_key, {})
         return {}
 
     try:
@@ -172,11 +190,11 @@ def load_pdf_layouts(pdf_path: str | Path) -> Dict[int, PageLayout]:
             xml_text = xml_file.read_text(encoding="utf-8", errors="replace") if xml_file.is_file() else ""
     except (subprocess.CalledProcessError, OSError, UnicodeError) as exc:
         logger.warning("pdftohtml -xml failed for %s: %s", pdf_path.name, exc)
-        _layout_cache[cache_key] = {}
+        _store_layout_cache(cache_key, {})
         return {}
 
     pages = _parse_pdftohtml_xml(xml_text)
-    _layout_cache[cache_key] = pages
+    _store_layout_cache(cache_key, pages)
     logger.debug("Loaded layout for %s pages from %s", len(pages), pdf_path.name)
     return pages
 
@@ -208,45 +226,6 @@ def attach_image_positions(
             info.display_height = rect.height
             info.page_width = layout.width
             info.page_height = layout.height
-
-
-def group_text_paragraphs(
-    blocks: Sequence[LayoutRect],
-    y_gap: float = 14.0,
-) -> List[LayoutRect]:
-    """Merge xml text lines into coarser reading-order paragraphs."""
-    if not blocks:
-        return []
-    ordered = sorted(blocks, key=lambda b: (b.y, b.x))
-    paragraphs: List[LayoutRect] = []
-    current: Optional[LayoutRect] = None
-    for block in ordered:
-        if current is None:
-            current = LayoutRect(
-                x=block.x,
-                y=block.y,
-                width=block.width,
-                height=block.height,
-                text=block.text,
-            )
-            continue
-        gap = block.y - current.y_bottom
-        if gap <= y_gap:
-            current.text = f"{current.text}\n{block.text}".strip()
-            current.width = max(current.width, block.x + block.width - current.x)
-            current.height = max(current.height, block.y_bottom - current.y)
-        else:
-            paragraphs.append(current)
-            current = LayoutRect(
-                x=block.x,
-                y=block.y,
-                width=block.width,
-                height=block.height,
-                text=block.text,
-            )
-    if current is not None:
-        paragraphs.append(current)
-    return paragraphs
 
 
 def native_text_covers_rect(
@@ -285,25 +264,3 @@ def is_duplicate_figure_text(ocr_text: str, native_text: str) -> bool:
     native_words = set(re.findall(r"\w+", native_n))
     overlap = sum(1 for w in ocr_words if w in native_words)
     return (overlap / len(ocr_words)) >= 0.82
-
-
-def merge_reading_order(
-    paragraphs: Sequence[LayoutRect],
-    figures: Sequence[Tuple[float, float, str]],
-) -> str:
-    """
-    Interleave native paragraphs and figure OCR by Y (then X).
-
-    figures: list of (y, x, text)
-    """
-    items: List[Tuple[float, float, str]] = []
-    for para in paragraphs:
-        if para.text.strip():
-            items.append((para.y, para.x, para.text.strip()))
-    for y, x, text in figures:
-        if (text or "").strip():
-            items.append((y, x, text.strip()))
-    items.sort(key=lambda t: (t[0], t[1]))
-    parts = [text for _y, _x, text in items if text]
-    merged = "\n\n".join(parts)
-    return re.sub(r"\n{3,}", "\n\n", merged).strip()

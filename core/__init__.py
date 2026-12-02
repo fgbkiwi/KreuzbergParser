@@ -1,7 +1,7 @@
 """
 Core modules initialization
 """
-from .kreuzberg_engine import KreuzbergOCREngine
+from .kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
 from .markdown_converter import MarkdownConverter
 from .form_templates import try_structured_extraction, ExtractionResult
 from .vlm_ocr import parse_page_image, reset_vlm_health, vlm_available
@@ -19,6 +19,7 @@ from .pje_sumario import (
 
 __all__ = [
     "KreuzbergOCREngine",
+    "ProcessingCancelledError",
     "MarkdownConverter",
     "try_structured_extraction",
     "ExtractionResult",

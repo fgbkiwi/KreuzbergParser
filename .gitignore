@@ -66,3 +66,7 @@ Processo_*_ocr*.md
 
 # Test PDFs
 tests/sample_pdfs/
+
+# RapidOCR ONNX models (downloaded at runtime) & UI preferences
+rapidocr_models/
+user_settings.json

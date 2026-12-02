@@ -41,11 +41,39 @@ def detect_from_ocr(text: str) -> Optional[str]:
     return detect_doc_kind_from_text(text)
 
 
+def _resolve_include_raw_details(include_raw_ocr_details: Optional[bool]) -> bool:
+    if include_raw_ocr_details is not None:
+        return bool(include_raw_ocr_details)
+    try:
+        from config import Config
+
+        return bool(getattr(Config, "INCLUDE_RAW_OCR_DETAILS", False))
+    except Exception:
+        return False
+
+
+def _append_raw_ocr_details(
+    out: List[str],
+    text: str,
+    *,
+    include_raw_ocr_details: bool,
+) -> None:
+    if not include_raw_ocr_details or not (text or "").strip():
+        return
+    out.append("")
+    out.append("<details><summary>Texto OCR completo</summary>")
+    out.append("")
+    out.append(text)
+    out.append("")
+    out.append("</details>")
+
+
 def format_labor_document(
     text: str,
     kind: Optional[str],
     *,
     tables_markdown: Optional[List[str]] = None,
+    include_raw_ocr_details: Optional[bool] = None,
 ) -> str:
     """
     Return improved Markdown for a known labor form.
@@ -53,6 +81,7 @@ def format_labor_document(
     Prefer Kreuzberg table markdown when provided; otherwise apply
     keyword/anchor formatting.
     """
+    include_details = _resolve_include_raw_details(include_raw_ocr_details)
     kind = refine_kind(kind, text)
     body = (text or "").strip()
     if not body and not tables_markdown:
@@ -73,17 +102,25 @@ def format_labor_document(
         return "\n".join(parts).strip()
 
     if kind == "trct":
-        parts.append(_format_trct(body))
+        parts.append(_format_trct(body, include_raw_ocr_details=include_details))
     elif kind == "cd_sd":
-        parts.append(_format_keyed_form(body, _CD_SD_KEYS))
+        parts.append(
+            _format_keyed_form(
+                body, _CD_SD_KEYS, include_raw_ocr_details=include_details
+            )
+        )
     elif kind == "ficha_registro":
-        parts.append(_format_keyed_form(body, _FICHA_KEYS))
+        parts.append(
+            _format_keyed_form(
+                body, _FICHA_KEYS, include_raw_ocr_details=include_details
+            )
+        )
     elif kind == "recibo":
-        parts.append(_format_recibo(body))
+        parts.append(_format_recibo(body, include_raw_ocr_details=include_details))
     elif kind == "fgts":
-        parts.append(_format_fgts(body))
+        parts.append(_format_fgts(body, include_raw_ocr_details=include_details))
     elif kind in {"cnh", "identidade"}:
-        parts.append(_format_cnh(body))
+        parts.append(_format_cnh(body, include_raw_ocr_details=include_details))
     else:
         parts.append(body)
 
@@ -94,7 +131,12 @@ def _strip_redundant_table_noise(text: str) -> str:
     return text.strip()
 
 
-def _format_keyed_form(text: str, keys: List[Tuple[str, str]]) -> str:
+def _format_keyed_form(
+    text: str,
+    keys: List[Tuple[str, str]],
+    *,
+    include_raw_ocr_details: bool = False,
+) -> str:
     """Extract label→value pairs into a Markdown list when possible."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     found: Dict[str, str] = {}
@@ -125,12 +167,9 @@ def _format_keyed_form(text: str, keys: List[Tuple[str, str]]) -> str:
     for _, label in keys:
         if label in found:
             out.append(f"| {label} | {found[label]} |")
-    out.append("")
-    out.append("<details><summary>Texto OCR completo</summary>")
-    out.append("")
-    out.append(text)
-    out.append("")
-    out.append("</details>")
+    _append_raw_ocr_details(
+        out, text, include_raw_ocr_details=include_raw_ocr_details
+    )
     return "\n".join(out)
 
 
@@ -139,13 +178,15 @@ _TRCT_FIELD_RE = re.compile(
 )
 
 
-def _format_trct(text: str) -> str:
+def _format_trct(text: str, *, include_raw_ocr_details: bool = False) -> str:
     rows = []
     for match in _TRCT_FIELD_RE.finditer(text):
         num, label, value = match.group(1), match.group(2).strip(), match.group(3).strip()
         rows.append((num, label, value))
     if len(rows) < 4:
-        return _format_keyed_form(text, _TRCT_KEYS)
+        return _format_keyed_form(
+            text, _TRCT_KEYS, include_raw_ocr_details=include_raw_ocr_details
+        )
 
     out = [
         "| Nº | Campo | Valor |",
@@ -153,16 +194,13 @@ def _format_trct(text: str) -> str:
     ]
     for num, label, value in rows:
         out.append(f"| {num} | {label} | {value} |")
-    out.append("")
-    out.append("<details><summary>Texto OCR completo</summary>")
-    out.append("")
-    out.append(text)
-    out.append("")
-    out.append("</details>")
+    _append_raw_ocr_details(
+        out, text, include_raw_ocr_details=include_raw_ocr_details
+    )
     return "\n".join(out)
 
 
-def _format_recibo(text: str) -> str:
+def _format_recibo(text: str, *, include_raw_ocr_details: bool = False) -> str:
     """Try to rebuild vencimentos/descontos as a markdown table."""
     lines = [ln.rstrip() for ln in text.splitlines()]
     table_rows: List[Tuple[str, str, str, str]] = []
@@ -198,18 +236,15 @@ def _format_recibo(text: str) -> str:
         if liquido:
             header.append("")
             header.append(f"**Valor líquido**: {liquido}")
-        header.append("")
-        header.append("<details><summary>Texto OCR completo</summary>")
-        header.append("")
-        header.append(text)
-        header.append("")
-        header.append("</details>")
+        _append_raw_ocr_details(
+            header, text, include_raw_ocr_details=include_raw_ocr_details
+        )
         return "\n".join(header)
 
     return text
 
 
-def _format_fgts(text: str) -> str:
+def _format_fgts(text: str, *, include_raw_ocr_details: bool = False) -> str:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     meta_keys = [
         (r"Nome\s*:", "Nome"),
@@ -220,7 +255,9 @@ def _format_fgts(text: str) -> str:
         (r"Data\s*Admiss", "Data Admissão"),
         (r"SALDO\s*:", "Saldo"),
     ]
-    meta = _format_keyed_form(text, meta_keys)
+    meta = _format_keyed_form(
+        text, meta_keys, include_raw_ocr_details=include_raw_ocr_details
+    )
 
     hist_re = re.compile(
         r"^(\d{2}/\d{2}/\d{4})\s+(.+?)\s+(-?[\d.,]+)\s+(-?[\d.,]+)?\s*$"
@@ -241,7 +278,7 @@ def _format_fgts(text: str) -> str:
     return meta if meta != text else text
 
 
-def _format_cnh(text: str) -> str:
+def _format_cnh(text: str, *, include_raw_ocr_details: bool = False) -> str:
     keys = [
         (r"Nome|NOME", "Nome"),
         (r"CPF", "CPF"),
@@ -253,7 +290,9 @@ def _format_cnh(text: str) -> str:
         (r"DOC\.?\s*IDENTIDADE|RG", "Documento de identidade"),
     ]
     # CNH OCR is noisy; still attempt structured fields
-    return _format_keyed_form(text, keys)
+    return _format_keyed_form(
+        text, keys, include_raw_ocr_details=include_raw_ocr_details
+    )
 
 
 _TRCT_KEYS = [

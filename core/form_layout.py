@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -154,18 +155,16 @@ class TableGrid:
 _OCR_FIXES: Sequence[Tuple[re.Pattern[str], str]] = (
     (re.compile(r"\bFis\.:", re.I), "Fls.:"),
     (re.compile(r"\b16\s+CER\b"), "16 CEP"),
-    (re.compile(r"\bCER\b"), "CEP"),
     (re.compile(r"\b130\s+[Ss]al[aá]rio"), "13o Salário"),
     (re.compile(r"\b64\.1\s+130\s+[Ss]al[aá]rio"), "64.1 13o Salário"),
     (re.compile(r"\b70\s+130\s+[Ss]al[aá]rio"), "70 13o Salário"),
     (re.compile(r"8\s+8[ºo°]"), "§ 8º"),
     (re.compile(r"81[ºo°]"), "§ 1º"),
-    (re.compile(r"CIC:"), "C/C:"),
     (re.compile(r"nydus\s+ru\b", re.I), "nydus RH"),
     (re.compile(r"\$J(\d)"), r"SJ\1"),
     (re.compile(r"\b0\.00\b"), "0,00"),
-    # 4.70540 → 4.705,40 (missing decimal comma)
-    (re.compile(r"\b(\d{1,3})\.(\d{3})(\d{2})\b"), r"\1.\2,\3"),
+    # Currency-guarded 4.70540 → 4.705,40 (avoid mangling RGs/accounts/protocols)
+    (re.compile(r"(R\$\s*)(\d{1,3})\.(\d{3})(\d{2})\b"), r"\1\2.\3,\4"),
 )
 
 
@@ -194,6 +193,7 @@ def tesseract_available() -> bool:
 
 
 _tesseract_resolved = False
+_tesseract_lock = threading.Lock()
 
 
 def _tesseract_names() -> tuple[str, ...]:
@@ -259,21 +259,26 @@ def _ensure_tesseract_cmd() -> bool:
         current = getattr(pytesseract.pytesseract, "tesseract_cmd", "")
         return bool(current and Path(str(current)).is_file())
 
-    current = getattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
-    if current and current != "tesseract":
-        path = Path(str(current))
-        if path.is_file():
-            _tesseract_resolved = True
-            return True
+    with _tesseract_lock:
+        if _tesseract_resolved:
+            current = getattr(pytesseract.pytesseract, "tesseract_cmd", "")
+            return bool(current and Path(str(current)).is_file())
 
-    found = _find_tesseract_binary()
-    if found is None:
-        return False
+        current = getattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
+        if current and current != "tesseract":
+            path = Path(str(current))
+            if path.is_file():
+                _tesseract_resolved = True
+                return True
 
-    pytesseract.pytesseract.tesseract_cmd = str(found)
-    _tesseract_resolved = True
-    logger.info("Tesseract cmd=%s", found)
-    return True
+        found = _find_tesseract_binary()
+        if found is None:
+            return False
+
+        pytesseract.pytesseract.tesseract_cmd = str(found)
+        _tesseract_resolved = True
+        logger.info("Tesseract cmd=%s", found)
+        return True
 
 
 def ocr_words(
@@ -376,7 +381,8 @@ def _iou(a: Word, b: Word) -> float:
     return inter / union if union else 0.0
 
 
-def _merge_word_lists(primary: List[Word], extra: List[Word], iou_thresh: float = 0.35) -> List[Word]:
+def merge_word_lists(primary: List[Word], extra: List[Word], iou_thresh: float = 0.35) -> List[Word]:
+    """Merge two word lists, deduplicating overlapping boxes by IoU."""
     out = list(primary)
     for word in extra:
         if any(_iou(word, existing) >= iou_thresh for existing in out):
@@ -389,6 +395,10 @@ def _merge_word_lists(primary: List[Word], extra: List[Word], iou_thresh: float 
         out.append(word)
     out.sort(key=lambda w: (w.y, w.x))
     return out
+
+
+def _merge_word_lists(primary: List[Word], extra: List[Word], iou_thresh: float = 0.35) -> List[Word]:
+    return merge_word_lists(primary, extra, iou_thresh=iou_thresh)
 
 
 # ---------------------------------------------------------------------------
@@ -414,33 +424,6 @@ def group_lines(words: Sequence[Word], y_tol_ratio: float = 0.55) -> List[Line]:
     current.words.sort(key=lambda w: w.x)
     lines.append(current)
     return lines
-
-
-def cluster_column_bands(
-    words: Sequence[Word],
-    *,
-    max_bands: int = 6,
-    min_gap_ratio: float = 0.08,
-) -> List[Tuple[int, int]]:
-    """Return ``(x_start, x_end)`` bands for multi-column forms."""
-    if not words:
-        return []
-    page_w = max(w.x2 for w in words)
-    if page_w <= 0:
-        return []
-    xs = sorted(w.cx for w in words)
-    gaps: List[Tuple[float, float, float]] = []
-    for a, b in zip(xs, xs[1:]):
-        gap = b - a
-        if gap >= page_w * min_gap_ratio:
-            gaps.append((gap, a, b))
-    gaps.sort(reverse=True)
-    cuts = sorted(mid for _, a, b in gaps[: max(0, max_bands - 1)] for mid in [(a + b) / 2])
-    bounds = [0.0, *cuts, float(page_w)]
-    bands: List[Tuple[int, int]] = []
-    for i in range(len(bounds) - 1):
-        bands.append((int(bounds[i]), int(bounds[i + 1])))
-    return bands or [(0, page_w)]
 
 
 def words_in_bbox(
@@ -539,7 +522,7 @@ def detect_table_grid(
                     ).strip()
                 row_cells.append(cell)
                 c += 1
-            grid.cells.append(_collapse_empty_leading(row_cells))
+            grid.cells.append(row_cells)
         if grid.n_rows < min_rows or grid.n_cols < min_cols:
             return None
         _apply_colspans(grid)
@@ -568,10 +551,6 @@ def _cluster_positions(positions: Sequence[int], gap: int) -> List[int]:
         else:
             clusters.append([pos])
     return [int(sum(c) / len(c)) for c in clusters]
-
-
-def _collapse_empty_leading(cells: List[Cell]) -> List[Cell]:
-    return cells
 
 
 def _apply_colspans(grid: TableGrid) -> None:
@@ -686,8 +665,3 @@ def _escape_html(text: str) -> str:
 
 def words_to_plain_text(words: Sequence[Word]) -> str:
     return "\n".join(line.text for line in group_lines(words) if line.text)
-
-
-def iter_line_windows(lines: Sequence[Line]) -> Iterable[Tuple[int, Line, List[Line]]]:
-    for i, line in enumerate(lines):
-        yield i, line, list(lines[i + 1 : i + 4])

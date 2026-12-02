@@ -2,8 +2,7 @@
 
 ## Powered by Kreuzberg 🚀
 
-![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)
-![Kreuzberg](https://img.shields.io/badge/Kreuzberg-0.6.0-green.svg)
+![Python](https://img.shields.io/badge/Python-3.12-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 **Sistema profissional de OCR otimizado para processos judiciais trabalhistas brasileiros**, com interface gráfica moderna e processamento inteligente de documentos mistos.
@@ -14,28 +13,23 @@ Otimizado para **PDFs gerados pelo PJe-JT**: cabeçalhos e rodapés de petiçõe
 
 ## ✨ Destaques da Implementação
 
-### 🎯 **90% Menos Código**
+### 🎯 **Pipeline Especializado para PJe-JT**
 
-- **Original**: 1,500+ linhas de código customizado
-- **Com Kreuzberg**: ~150 linhas de código core
-- **Resultado**: Manutenção drasticamente simplificada
+- Leitura do **SUMÁRIO PJe** para identificar tipos de documento por ID de assinatura
+- Remoção de **timbres/rodapés** repetitivos com preservação de despachos, decisões, sentenças e intimações
+- Retenção das linhas de assinatura digital apenas na **última página** de cada documento
+- Templates determinísticos para formulários trabalhistas (TRCT, ficha de registro, contracheque, FGTS, CD/SD)
 
+### ⚡ **Performance e Aceleração**
 
+- Core em Rust (Kreuzberg) + Poppler para classificação rápida de páginas nativas vs. escaneadas
+- Aceleração GPU via ONNX Runtime CUDA (RapidOCR e PaddleOCR nativo)
+- Fallback opcional para VLMs locais (Ollama / vLLM) apenas quando templates e OCR não bastam
 
-### ⚡ **3-5x Mais Rápido**
+### 📄 **Foco em PDFs Judiciais**
 
-- Core em Rust com otimizações SIMD
-- Processamento paralelo nativo
-- Streaming de arquivos grandes
-
-
-
-### 📦 **50+ Formatos Suportados**
-
-- PDFs (nativos e escaneados)
-- Documentos Office (DOCX, XLSX, PPTX)
-- Imagens (PNG, JPG, TIFF, etc.)
-- E-mails, arquivos compactados, e mais
+- Entrada em **PDF** (nativos, híbridos com figuras/prints e escaneados), via interface Flet ou CLI (`cli.py`)
+- Contagem automática de tokens (OpenAI `tiktoken` + Gemini `Gemma3`) com alerta de janela de contexto
 
 ---
 
@@ -54,34 +48,31 @@ Otimizado para **PDFs gerados pelo PJe-JT**: cabeçalhos e rodapés de petiçõe
 
 
 
-### 🚀 Três Modos de Processamento
-
-
+### 🚀 Cinco Modos de Processamento
 
 #### ⚡ **Express (Rápido) - Tesseract 200 DPI**
 
 - Tesseract OCR
 - Processamento mínimo
 - Ideal para documentos simples
-- **~0.5-1 página/segundo**
-
-
 
 #### 💻 **CPU - Tesseract 300 DPI + tabelas**
 
-- Tesseract OCR com pré-processamento
-- Correção de perspectiva e rotação
-- Detecção de tabelas
-- **~0.2-0.5 página/segundo**
-
-
+- Tesseract OCR com pré-processamento e detecção de tabelas
 
 #### 🚀 **GPU - RapidOCR CUDA**
 
-- RapidOCR GPU-accelerated (PP-OCR ONNX + onnxruntime-gpu)
-- Máxima acurácia
-- **~1-2 páginas/segundo**
-- **Requisitos**: NVIDIA GPU (RTX 50 / CUDA 13 no alvo atual)
+- RapidOCR GPU-accelerated (PP-OCR ONNX + `onnxruntime-gpu`)
+- Disponível no Windows e no Linux com GPU NVIDIA compatível
+
+#### 📄 **PaddleOCR CPU - 300 DPI**
+
+- Kreuzberg PaddleOCR em CPU (modelo mobile)
+
+#### 🚀 **PaddleOCR GPU - 300 DPI (só Linux)**
+
+- Kreuzberg PaddleOCR nativo com `AccelerationConfig(provider="cuda")` e wheel `ort-dynamic`
+- Requisitos: NVIDIA GPU (driver 580+ / CUDA 13) + `./scripts/build_kreuzberg_gpu.sh`
 - DPI de formulários: 300 (`config.py`)
 
 
@@ -416,11 +407,14 @@ do instalador Windows). O pacote instala CPython 3.12 + venv CUDA em
 ### Iniciar Aplicação
 
 ```bash
-# Linux / macOS
+# Interface gráfica (Linux / macOS)
 .venv/bin/python main.py
 
-# Windows
+# Interface gráfica (Windows)
 .\.venv\Scripts\python.exe main.py
+
+# Linha de comando (headless / batch)
+.venv/bin/python cli.py processo.pdf -o ./output --mode cpu --vlm off
 ```
 
 A interface gráfica será aberta automaticamente.

@@ -11,13 +11,15 @@ Degrades gracefully: returns None when the backend is down or times out.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import os
 import re
+import socket
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +71,193 @@ PADDLEOCR_VL_PROMPT = "OCR:"
 
 # One 300 DPI page is ~4300 prompt tokens; Ollama's default context is 4096.
 OLLAMA_NUM_CTX = 16384
+OLLAMA_PARSE_NUM_CTX = 8192
+OLLAMA_DESCRIBE_NUM_CTX = 4096
+VLM_PARSE_MAX_SIDE = 1600
+VLM_DESCRIBE_MAX_SIDE = 1024
+OLLAMA_KEEP_ALIVE = "2m"
 # Caption replies are short; keep generation budget modest.
 OLLAMA_DESCRIBE_NUM_PREDICT = 1024
+
+
+def _vlm_cfg(name: str, default):
+    try:
+        from config import Config
+    except Exception:
+        Config = None  # type: ignore
+    return _cfg(Config, name, default)
+
+
+def _downscale_for_vlm(png_bytes: bytes, max_side: int) -> bytes:
+    """Resize large rasters to bound VLM vision tokens and CLIP VRAM."""
+    if not png_bytes or max_side <= 0:
+        return png_bytes
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            if max(img.size) <= max_side:
+                return png_bytes
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            else:
+                img = img.copy()
+            resample = (
+                Image.Resampling.LANCZOS
+                if hasattr(Image, "Resampling")
+                else Image.LANCZOS
+            )
+            img.thumbnail((max_side, max_side), resample)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return png_bytes
+
+
+def _is_vlm_oom_detail(detail: Optional[str]) -> bool:
+    low = (detail or "").lower()
+    return (
+        "out of memory" in low
+        or "cudamalloc" in low
+        or "failed to allocate cuda" in low
+    )
+
+
+def _build_ollama_chat_payload(
+    *,
+    model: str,
+    system_prompt: str,
+    user_text: str,
+    image_b64: str,
+    num_ctx: int,
+    num_predict: int,
+    keep_alive: str,
+) -> dict:
+    return {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": 0,
+            "num_ctx": int(num_ctx),
+            "num_predict": int(num_predict),
+        },
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": user_text,
+                "images": [image_b64],
+            },
+        ],
+    }
+
+
+def _resolve_vlm_settings(
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+    timeout_s: Optional[float] = None,
+) -> Tuple[str, str, str, float]:
+    try:
+        from config import Config
+    except Exception:
+        Config = None  # type: ignore
+
+    resolved_url = (
+        base_url or _cfg(Config, "VLM_BASE_URL", "http://127.0.0.1:11434/v1")
+    ).rstrip("/")
+    resolved_model = model or _cfg(Config, "VLM_MODEL", "qwen3-vl:8b-instruct")
+    resolved_key = api_key if api_key is not None else _cfg(Config, "VLM_API_KEY", "")
+    if not resolved_key:
+        resolved_key = (
+            os.environ.get("NVIDIA_API_KEY")
+            or os.environ.get("VLM_API_KEY")
+            or "ollama"
+        )
+    resolved_timeout = float(
+        timeout_s if timeout_s is not None else _cfg(Config, "VLM_TIMEOUT_S", 90)
+    )
+    return resolved_url, resolved_model, resolved_key, resolved_timeout
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        if "timed out" in str(reason or "").lower():
+            return True
+    return "timed out" in str(exc).lower()
+
+
+def _post_json_result(
+    url: str,
+    payload: dict,
+    *,
+    api_key: str,
+    timeout_s: float,
+    base_url: str,
+    model: str,
+    action_label: str,
+) -> Tuple[Optional[dict], Optional[str]]:
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        logger.warning("%s HTTP %s (%s): %s", action_label, exc.code, url, detail)
+        return None, detail
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        if _is_timeout_error(exc):
+            logger.warning(
+                "%s atingiu timeout de %.1fs (%s): %s",
+                action_label,
+                timeout_s,
+                url,
+                exc,
+            )
+            return None, None
+        _mark_unreachable(base_url, model, exc)
+        return None, None
+
+    try:
+        return json.loads(raw), None
+    except json.JSONDecodeError:
+        logger.warning("%s returned non-JSON payload", action_label)
+        return None, None
+
+
+def _post_json(
+    url: str,
+    payload: dict,
+    *,
+    api_key: str,
+    timeout_s: float,
+    base_url: str,
+    model: str,
+    action_label: str,
+) -> Optional[dict]:
+    data, _detail = _post_json_result(
+        url,
+        payload,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        base_url=base_url,
+        model=model,
+        action_label=action_label,
+    )
+    return data
 
 
 def parse_page_image(
@@ -82,17 +269,12 @@ def parse_page_image(
     timeout_s: Optional[float] = None,
 ) -> Optional[str]:
     """Send a page raster to the configured VLM. Return markdown or None."""
-    try:
-        from config import Config
-    except Exception:
-        Config = None  # type: ignore
-
-    base_url = (base_url or _cfg(Config, "VLM_BASE_URL", "http://127.0.0.1:11434/v1")).rstrip("/")
-    model = model or _cfg(Config, "VLM_MODEL", "qwen3-vl:8b-instruct")
-    api_key = api_key if api_key is not None else _cfg(Config, "VLM_API_KEY", "")
-    if not api_key:
-        api_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("VLM_API_KEY") or "ollama"
-    timeout_s = float(timeout_s if timeout_s is not None else _cfg(Config, "VLM_TIMEOUT_S", 90))
+    base_url, model, api_key, timeout_s = _resolve_vlm_settings(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
 
     if not png_bytes:
         return None
@@ -106,7 +288,19 @@ def parse_page_image(
         return None
 
     parse_mode = _is_nemotron_parse(model)
-    b64 = base64.b64encode(png_bytes).decode("ascii")
+    paddle_vl_mode = _is_paddleocr_vl(model)
+    ollama_mode = _is_ollama(base_url)
+
+    parse_max_side = int(_vlm_cfg("VLM_PARSE_MAX_SIDE", VLM_PARSE_MAX_SIDE))
+    parse_num_ctx = int(_vlm_cfg("OLLAMA_PARSE_NUM_CTX", OLLAMA_PARSE_NUM_CTX))
+    keep_alive = str(_vlm_cfg("OLLAMA_KEEP_ALIVE", OLLAMA_KEEP_ALIVE))
+
+    prepared_bytes = (
+        png_bytes
+        if (parse_mode or paddle_vl_mode)
+        else _downscale_for_vlm(png_bytes, parse_max_side)
+    )
+    b64 = base64.b64encode(prepared_bytes).decode("ascii")
     data_url = f"data:image/png;base64,{b64}"
     url = f"{base_url}/chat/completions"
 
@@ -125,7 +319,7 @@ def parse_page_image(
                 },
             ],
         }
-    elif _is_paddleocr_vl(model):
+    elif paddle_vl_mode:
         # Task prompt only, image first; the model ignores free-form instructions.
         payload = {
             "model": model,
@@ -141,31 +335,19 @@ def parse_page_image(
                 },
             ],
         }
-    elif _is_ollama(base_url):
+    elif ollama_mode:
         # Ollama's OpenAI endpoint cannot set the context size and rejects the
         # page with HTTP 400; the native API takes num_ctx per request.
         url = f"{base_url[: -len('/v1')]}/api/chat"
-        payload = {
-            "model": model,
-            "stream": False,
-            # Thinking models can spend the whole num_predict budget reasoning
-            # and return empty content. qwen3-vl:8b ignores this flag, which is
-            # why the preset uses the -instruct tag.
-            "think": False,
-            "options": {
-                "temperature": 0,
-                "num_ctx": OLLAMA_NUM_CTX,
-                "num_predict": 4096,
-            },
-            "messages": [
-                {"role": "system", "content": LLAMAPARSE_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": "Transcreva esta página.",
-                    "images": [b64],
-                },
-            ],
-        }
+        payload = _build_ollama_chat_payload(
+            model=model,
+            system_prompt=LLAMAPARSE_SYSTEM_PROMPT,
+            user_text="Transcreva esta página.",
+            image_b64=b64,
+            num_ctx=parse_num_ctx,
+            num_predict=4096,
+            keep_alive=keep_alive,
+        )
     else:
         payload = {
             "model": model,
@@ -183,27 +365,45 @@ def parse_page_image(
             ],
         }
 
-    body = json.dumps(payload).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            raw = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        logger.warning("VLM HTTP %s (%s): %s", exc.code, url, detail)
-        return None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        _mark_unreachable(base_url, model, exc)
-        return None
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("VLM returned non-JSON payload")
+    data, detail = _post_json_result(
+        url,
+        payload,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        base_url=base_url,
+        model=model,
+        action_label="VLM",
+    )
+    if data is None and ollama_mode and _is_vlm_oom_detail(detail):
+        retry_side = max(512, parse_max_side // 2)
+        retry_ctx = min(parse_num_ctx, 4096)
+        logger.info(
+            "VLM sem VRAM no Ollama; tentando novamente com max_side=%s num_ctx=%s",
+            retry_side,
+            retry_ctx,
+        )
+        retry_b64 = base64.b64encode(
+            _downscale_for_vlm(prepared_bytes, retry_side)
+        ).decode("ascii")
+        retry_payload = _build_ollama_chat_payload(
+            model=model,
+            system_prompt=LLAMAPARSE_SYSTEM_PROMPT,
+            user_text="Transcreva esta página.",
+            image_b64=retry_b64,
+            num_ctx=retry_ctx,
+            num_predict=2048,
+            keep_alive=keep_alive,
+        )
+        data, _ = _post_json_result(
+            url,
+            retry_payload,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            base_url=base_url,
+            model=model,
+            action_label="VLM",
+        )
+    if data is None:
         return None
 
     text = _message_text(data)
@@ -219,17 +419,11 @@ def supports_image_description(
     base_url: Optional[str] = None,
     model: Optional[str] = None,
 ) -> bool:
-    """True when the configured VLM can free-form caption photos (Qwen/Ollama)."""
-    try:
-        from config import Config
-    except Exception:
-        Config = None  # type: ignore
-    base_url = (base_url or _cfg(Config, "VLM_BASE_URL", "http://127.0.0.1:11434/v1")).rstrip("/")
-    model = model or _cfg(Config, "VLM_MODEL", "qwen3-vl:8b-instruct")
-    if _is_nemotron_parse(model) or _is_paddleocr_vl(model):
+    """True when the configured VLM can free-form caption photos (any non-parse VLM)."""
+    _, resolved_model, _, _ = _resolve_vlm_settings(base_url=base_url, model=model)
+    if _is_nemotron_parse(resolved_model) or _is_paddleocr_vl(resolved_model):
         return False
-    # Free-form caption: Ollama Qwen path, or any OpenAI-compatible non-parse model.
-    return bool(model) and (_is_ollama(base_url) or "qwen" in (model or "").lower())
+    return bool(resolved_model)
 
 
 def format_image_description_block(
@@ -267,18 +461,13 @@ def describe_image(
     api_key: Optional[str] = None,
     timeout_s: Optional[float] = None,
 ) -> Optional[str]:
-    """Caption a photograph / figure with no usable OCR text. Qwen/Ollama only."""
-    try:
-        from config import Config
-    except Exception:
-        Config = None  # type: ignore
-
-    base_url = (base_url or _cfg(Config, "VLM_BASE_URL", "http://127.0.0.1:11434/v1")).rstrip("/")
-    model = model or _cfg(Config, "VLM_MODEL", "qwen3-vl:8b-instruct")
-    api_key = api_key if api_key is not None else _cfg(Config, "VLM_API_KEY", "")
-    if not api_key:
-        api_key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("VLM_API_KEY") or "ollama"
-    timeout_s = float(timeout_s if timeout_s is not None else _cfg(Config, "VLM_TIMEOUT_S", 90))
+    """Caption a photograph / figure with no usable OCR text."""
+    base_url, model, api_key, timeout_s = _resolve_vlm_settings(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
 
     if not png_bytes:
         return None
@@ -297,30 +486,27 @@ def describe_image(
         )
         return None
 
-    b64 = base64.b64encode(png_bytes).decode("ascii")
+    desc_max_side = int(_vlm_cfg("VLM_DESCRIBE_MAX_SIDE", VLM_DESCRIBE_MAX_SIDE))
+    desc_num_ctx = int(_vlm_cfg("OLLAMA_DESCRIBE_NUM_CTX", OLLAMA_DESCRIBE_NUM_CTX))
+    keep_alive = str(_vlm_cfg("OLLAMA_KEEP_ALIVE", OLLAMA_KEEP_ALIVE))
+
+    prepared_bytes = _downscale_for_vlm(png_bytes, desc_max_side)
+    b64 = base64.b64encode(prepared_bytes).decode("ascii")
     data_url = f"data:image/png;base64,{b64}"
     url = f"{base_url}/chat/completions"
+    ollama_mode = _is_ollama(base_url)
 
-    if _is_ollama(base_url):
+    if ollama_mode:
         url = f"{base_url[: -len('/v1')]}/api/chat"
-        payload = {
-            "model": model,
-            "stream": False,
-            "think": False,
-            "options": {
-                "temperature": 0,
-                "num_ctx": OLLAMA_NUM_CTX,
-                "num_predict": OLLAMA_DESCRIBE_NUM_PREDICT,
-            },
-            "messages": [
-                {"role": "system", "content": IMAGE_DESCRIBE_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": "Descreva esta imagem.",
-                    "images": [b64],
-                },
-            ],
-        }
+        payload = _build_ollama_chat_payload(
+            model=model,
+            system_prompt=IMAGE_DESCRIBE_SYSTEM_PROMPT,
+            user_text="Descreva esta imagem.",
+            image_b64=b64,
+            num_ctx=desc_num_ctx,
+            num_predict=OLLAMA_DESCRIBE_NUM_PREDICT,
+            keep_alive=keep_alive,
+        )
     else:
         payload = {
             "model": model,
@@ -338,27 +524,45 @@ def describe_image(
             ],
         }
 
-    body = json.dumps(payload).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            raw = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        logger.warning("VLM describe HTTP %s (%s): %s", exc.code, url, detail)
-        return None
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        _mark_unreachable(base_url, model, exc)
-        return None
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("VLM describe returned non-JSON payload")
+    data, detail = _post_json_result(
+        url,
+        payload,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        base_url=base_url,
+        model=model,
+        action_label="VLM describe",
+    )
+    if data is None and ollama_mode and _is_vlm_oom_detail(detail):
+        retry_side = max(512, desc_max_side // 2)
+        retry_ctx = min(desc_num_ctx, 2048)
+        logger.info(
+            "VLM describe sem VRAM no Ollama; tentando novamente com max_side=%s num_ctx=%s",
+            retry_side,
+            retry_ctx,
+        )
+        retry_b64 = base64.b64encode(
+            _downscale_for_vlm(prepared_bytes, retry_side)
+        ).decode("ascii")
+        retry_payload = _build_ollama_chat_payload(
+            model=model,
+            system_prompt=IMAGE_DESCRIBE_SYSTEM_PROMPT,
+            user_text="Descreva esta imagem.",
+            image_b64=retry_b64,
+            num_ctx=retry_ctx,
+            num_predict=OLLAMA_DESCRIBE_NUM_PREDICT,
+            keep_alive=keep_alive,
+        )
+        data, _ = _post_json_result(
+            url,
+            retry_payload,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            base_url=base_url,
+            model=model,
+            action_label="VLM describe",
+        )
+    if data is None:
         return None
 
     text = _message_text(data)
@@ -369,27 +573,32 @@ def vlm_available(
     *,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
+    api_key: Optional[str] = None,
     timeout_s: float = 8.0,
 ) -> bool:
     """Cheap health check against the OpenAI-compatible `/models` endpoint.
 
     Default timeout is generous: cold Ollama startups often exceed 2s.
     """
-    try:
-        from config import Config
-    except Exception:
-        Config = None  # type: ignore
-    base_url = (base_url or _cfg(Config, "VLM_BASE_URL", "http://127.0.0.1:11434/v1")).rstrip("/")
-    url = f"{base_url}/models"
-    request = urllib.request.Request(url, method="GET")
+    resolved_url, resolved_model, resolved_key, _ = _resolve_vlm_settings(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
+    url = f"{resolved_url}/models"
+    headers = {}
+    if resolved_key and resolved_key != "ollama":
+        headers["Authorization"] = f"Bearer {resolved_key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             ok = 200 <= response.status < 300
     except Exception as exc:
-        _mark_unreachable(base_url, model, exc)
+        _mark_unreachable(resolved_url, resolved_model, exc)
         return False
     if ok:
-        _unreachable.pop(base_url, None)
+        _unreachable.pop(resolved_url, None)
     return ok
 
 

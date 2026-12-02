@@ -151,8 +151,3 @@ class GPUDetector:
 
 # Global instance
 gpu_detector = GPUDetector()
-
-
-def check_gpu_requirements(min_vram_gb: float = 4.0) -> tuple[bool, str]:
-    """Helper function to check GPU requirements"""
-    return gpu_detector.is_gpu_suitable(min_vram_gb)

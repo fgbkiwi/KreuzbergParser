@@ -86,24 +86,40 @@ uv pip sync requirements.txt
 Ou via script (resolve + opcional sync):
 
 ```bash
-./scripts/update_deps.sh --sync          # atualiza requirements.txt e instala
-./scripts/update_deps.sh --check         # resolve em temp, compara, não grava
+./scripts/update_deps.sh                               # atualiza requirements.txt, sincroniza .venv e tools
+./scripts/update_deps.sh --no-sync                     # só atualiza requirements.txt (sem mexer no .venv)
+./scripts/update_deps.sh --check                       # resolve em temp, compara, não grava
+./scripts/update_deps.sh --rebuild-kreuzberg-gpu       # recompila wheel GPU se a versão mudou
+./scripts/update_deps.sh --nemotron                    # também atualiza .venv-nemotron (--upgrade)
 ```
 
 O `--sync` reinstala automaticamente o wheel GPU local do Kreuzberg
 (`vendor/wheels/kreuzberg-*.whl`) por cima do wheel CPU do PyPI. Se o wheel
-não existir, gere-o com `./scripts/build_kreuzberg_gpu.sh`.
+não existir, gere-o com `./scripts/build_kreuzberg_gpu.sh` (que lê a versão
+de `requirements.txt`, ou aceita `--tag vX.Y.Z`).
+
+Para atualizar o ambiente isolado do Nemotron Parse separadamente:
+
+```bash
+./scripts/setup_nemotron_venv.sh --upgrade
+```
 
 ### Windows
 
 **Não** use `uv pip sync requirements.txt` (pins de wheels `nvidia-*` resolvidos no Linux). Use:
 
 ```powershell
-.\scripts\update_deps.ps1 -Sync          # requirements.in + checagem
-.\scripts\update_deps.ps1 -Check         # só valida conflitos no .venv
+.\scripts\update_deps.ps1 -Sync          # compila + sync exato do .venv + tools instalados
+.\scripts\update_deps.ps1 -Check         # valida conflitos e checa atualizações no PyPI
+.\scripts\update_deps.ps1 -DryRun        # pré-visualiza mudanças sem alterar o .venv
+.\scripts\update_deps.ps1 -UpdateLock    # também regenera requirements.txt (Linux)
+.\scripts\update_deps.ps1 -IncludeBuild  # inclui/atualiza pynsist junto
 ```
 
-O script remove pacotes Paddle/EasyOCR / PyTorch / `nvidia-cufile*` se aparecerem e
-normaliza OpenCV para um único provedor `cv2` (`opencv-python-headless`).
+O script resolve `requirements.in` com `--excludes` para OpenCV GUI/contrib, faz
+`uv pip sync` no `.venv` (atualizando deps diretas, transitivas e wheels CUDA/cuDNN
+`nvidia-*` e removendo órfãos), atualiza ferramentas companheiras instaladas
+(`pynsist`, `pytest`, `pip`, `setuptools`, `wheel`) sob as mesmas restrições,
+invalida `flet-windows.zip` em cache se `flet-desktop` mudar e valida conflitos.
 
 Verificação periódica (aviso apenas, sem upgrade): `scripts/check_updates.py` — chamado de forma não bloqueante em `main.py`.

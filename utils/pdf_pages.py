@@ -53,16 +53,17 @@ def extract_pages_text(pdf_path: str | Path) -> List[str]:
 
     if "\f" in raw_text:
         parts = raw_text.split("\f")
-        pages = [part.strip() for part in parts if part.strip()]
-        if len(pages) == expected_pages:
-            return pages
-        if len(pages) == expected_pages + 1 and not parts[-1].strip():
+        if len(parts) == expected_pages:
+            return [part.strip() for part in parts]
+        if len(parts) == expected_pages + 1 and not parts[-1].strip():
             return [part.strip() for part in parts[:expected_pages]]
         logger.warning(
             "Form-feed split returned %s pages, expected %s; using per-page extraction",
-            len(pages),
+            len(parts),
             expected_pages,
         )
+    elif expected_pages == 1:
+        return [raw_text.strip()]
 
     logger.info("Falling back to per-page pdftotext extraction for %s", pdf_path.name)
     return [_extract_single_page_text(pdf_path, page_num, pdftotext) for page_num in range(1, expected_pages + 1)]

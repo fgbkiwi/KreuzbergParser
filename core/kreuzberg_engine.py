@@ -7,13 +7,18 @@ formats known labor forms.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
+import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 try:
     import kreuzberg as _kreuzberg_mod
@@ -27,7 +32,12 @@ except ImportError:
 kreuzberg: Any = _kreuzberg_mod
 
 from config import Config, ProcessingMode, is_gpu_mode
-from core.form_templates import TEMPLATE_KINDS, try_structured_extraction
+from core.form_layout import tesseract_available
+from core.form_templates import (
+    TEMPLATE_KINDS,
+    extract_with_template,
+    try_structured_extraction,
+)
 from core.labor_forms import format_labor_document, refine_kind
 from core.letterhead import apply_letterhead_strip
 from core.page_classifier import (
@@ -73,8 +83,17 @@ _GPU_OOM_RE = re.compile(
 )
 
 
+class ProcessingCancelledError(RuntimeError):
+    """Raised when a running OCR job is cancelled via cancel_event."""
+
+
 def _is_gpu_oom(exc: BaseException) -> bool:
     return bool(_GPU_OOM_RE.search(str(exc)))
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProcessingCancelledError("Processamento cancelado pelo usuário.")
 
 # Document kinds that benefit from high DPI + Tesseract tables
 FORM_KINDS = {
@@ -101,11 +120,10 @@ class KreuzbergOCREngine:
         self.mode = mode
         self.config = config or Config()
         self.mode_config = self.config.get_mode_config(mode)
-        self._paddle_gpu = None
         self._paddle_native_cuda_error: Optional[BaseException] = None
-        self._paddle_gpu_fallback_lines: List[str] = []
         # Imagens cujo OCR na GPU falhou por falta de VRAM e foi refeito na CPU.
         self._gpu_oom_cpu_retries = 0
+        self._vlm_describe_cache: Dict[str, str] = {}
         self._sumario = {}
         self._layouts = {}
         self.enable_template_extraction = bool(
@@ -166,6 +184,7 @@ class KreuzbergOCREngine:
         vlm_base_url: Optional[str] = None,
         vlm_model: Optional[str] = None,
         retarget_session: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict:
         start_time = time.time()
         pdf_path = Path(pdf_path)
@@ -173,59 +192,75 @@ class KreuzbergOCREngine:
         if not pdf_path.exists():
             raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
+        _check_cancelled(cancel_event)
+
+        orig_templates = self.enable_template_extraction
+        orig_vlm = self.enable_vlm_fallback
+        orig_vlm_url = self.vlm_base_url
+        orig_vlm_model = self.vlm_model
+        self._gpu_oom_cpu_retries = 0
+        self._vlm_describe_cache = {}
+
         processo = (
             extract_cnj_process_number(pdf_path=pdf_path) or pdf_path.stem
         )
 
-        if enable_templates is not None:
-            self.enable_template_extraction = bool(enable_templates)
-        if vlm_backend is not None:
-            preset = self.config.vlm_preset(vlm_backend)
-            self.enable_vlm_fallback = bool(preset.get("enabled"))
-            self.vlm_base_url = preset.get("base_url") or ""
-            self.vlm_model = preset.get("model") or ""
-        if enable_vlm is not None:
-            self.enable_vlm_fallback = bool(enable_vlm)
-        if vlm_base_url:
-            self.vlm_base_url = vlm_base_url
-        if vlm_model:
-            self.vlm_model = vlm_model
-
-        # Before run_file_suffix, so the log/output names match what really ran.
-        if self.enable_vlm_fallback:
-            self._check_vlm_endpoint()
-
-        run_suffix = self.config.run_file_suffix(
-            self.mode,
-            vlm_backend,
-            enable_vlm=self.enable_vlm_fallback,
-        )
-        log_path = attach_process_log_file(
-            processo,
-            self.config,
-            suffix=run_suffix,
-            retarget_session=retarget_session,
-        )
-        logger.info("Processing PDF: %s (processo=%s)", pdf_path.name, processo)
-        logger.info("Audit log: %s", log_path)
-        self._log_paddle_gpu_fallback_alert(etapa="início do processamento")
-
-        if images_output_dir is None:
-            images_dir = pdf_path.parent / f"{pdf_path.stem}_images"
-        else:
-            images_dir = Path(images_output_dir)
-        images_dir.mkdir(parents=True, exist_ok=True)
-
-        logger.info(
-            "Form templates=%s VLM fallback=%s model=%s url=%s suffix=%s",
-            self.enable_template_extraction,
-            self.enable_vlm_fallback,
-            self.vlm_model or "-",
-            self.vlm_base_url or "-",
-            run_suffix,
-        )
-
+        temp_images_ctx: Optional[tempfile.TemporaryDirectory] = None
         try:
+            if enable_templates is not None:
+                self.enable_template_extraction = bool(enable_templates)
+            if vlm_backend is not None:
+                preset = self.config.vlm_preset(vlm_backend)
+                self.enable_vlm_fallback = bool(preset.get("enabled"))
+                self.vlm_base_url = preset.get("base_url") or ""
+                self.vlm_model = preset.get("model") or ""
+            if enable_vlm is not None:
+                self.enable_vlm_fallback = bool(enable_vlm)
+            if vlm_base_url:
+                self.vlm_base_url = vlm_base_url
+            if vlm_model:
+                self.vlm_model = vlm_model
+
+            # Before run_file_suffix, so the log/output names match what really ran.
+            if self.enable_vlm_fallback:
+                self._check_vlm_endpoint()
+
+            run_suffix = self.config.run_file_suffix(
+                self.mode,
+                vlm_backend,
+                enable_vlm=self.enable_vlm_fallback,
+            )
+            log_path = attach_process_log_file(
+                processo,
+                self.config,
+                suffix=run_suffix,
+                retarget_session=retarget_session,
+            )
+            logger.info("Processing PDF: %s (processo=%s)", pdf_path.name, processo)
+            logger.info("Audit log: %s", log_path)
+
+            if images_output_dir is not None:
+                images_dir = Path(images_output_dir)
+                images_dir.mkdir(parents=True, exist_ok=True)
+                keep_images_dir: Optional[str] = str(images_dir)
+            elif getattr(self.config, "EMBED_IMAGES_IN_MD", False):
+                images_dir = pdf_path.parent / f"{pdf_path.stem}_images"
+                images_dir.mkdir(parents=True, exist_ok=True)
+                keep_images_dir = str(images_dir)
+            else:
+                temp_images_ctx = tempfile.TemporaryDirectory(prefix="kb_imgs_")
+                images_dir = Path(temp_images_ctx.name)
+                keep_images_dir = None
+
+            logger.info(
+                "Form templates=%s VLM fallback=%s model=%s url=%s suffix=%s",
+                self.enable_template_extraction,
+                self.enable_vlm_fallback,
+                self.vlm_model or "-",
+                self.vlm_base_url or "-",
+                run_suffix,
+            )
+
             try:
                 ensure_poppler(self.config.POPPLER_DIR)
             except Exception as exc:
@@ -239,6 +274,7 @@ class KreuzbergOCREngine:
                     "No macOS: brew install poppler."
                 )
 
+            _check_cancelled(cancel_event)
             page_texts = extract_pages_text(pdf_path)
             total_pages = len(page_texts) or get_page_count(pdf_path)
             if not page_texts:
@@ -305,6 +341,7 @@ class KreuzbergOCREngine:
             try:
                 idx = 0
                 while idx < total:
+                    _check_cancelled(cancel_event)
                     classification = classifications[idx]
                     if classification.page_class == "image_page":
                         run_end = idx + 1
@@ -322,18 +359,11 @@ class KreuzbergOCREngine:
                             page_texts=page_texts,
                             images_dir=images_dir,
                             prefetch=prefetch,
+                            progress_callback=progress_callback,
+                            total_pages=total,
+                            cancel_event=cancel_event,
                         )
-                        for offset, page_data in enumerate(batch_pages):
-                            pages_data.append(page_data)
-                            if progress_callback:
-                                try:
-                                    progress_callback(
-                                        run[offset].page, total, page_data
-                                    )
-                                except Exception as cb_exc:
-                                    logger.debug(
-                                        "Progress callback error: %s", cb_exc
-                                    )
+                        pages_data.extend(batch_pages)
                         idx = run_end
                         continue
 
@@ -360,6 +390,11 @@ class KreuzbergOCREngine:
 
             total_time = time.time() - start_time
             stats = self._calculate_statistics(pages_data, total_time)
+            final_suffix = self.config.run_file_suffix(
+                self.mode,
+                vlm_backend,
+                enable_vlm=self.enable_vlm_fallback,
+            )
 
             return {
                 "pages": pages_data,
@@ -368,20 +403,18 @@ class KreuzbergOCREngine:
                     "filename": pdf_path.name,
                     "processo": processo,
                     "total_pages": stats.get("total_pages", len(pages_data)),
-                    "mode": self.mode,
+                    "mode": str(self.mode),
                     "backend": self.mode_config.get("backend"),
                     "processing_time": total_time,
-                    "images_dir": str(images_dir),
+                    "images_dir": keep_images_dir,
                     "log_path": str(log_path),
-                    "run_suffix": run_suffix,
+                    "run_suffix": final_suffix,
                     "sumario_docs": len(self._sumario),
                     "template_extraction": self.enable_template_extraction,
                     "vlm_fallback": self.enable_vlm_fallback,
                     "vlm_model": self.vlm_model,
                     "vlm_base_url": self.vlm_base_url,
                     "ocr_library": self._ocr_library(),
-                    "paddle_gpu_fallback": self._paddle_gpu is not None,
-                    "paddle_gpu_fallback_alert": self._paddle_gpu_fallback_text(),
                     "paddle_native_cuda_error": (
                         f"{type(self._paddle_native_cuda_error).__name__}: "
                         f"{self._paddle_native_cuda_error}"
@@ -390,14 +423,22 @@ class KreuzbergOCREngine:
                     ),
                 },
             }
+        except ProcessingCancelledError:
+            logger.info("Processing cancelled by user: %s", pdf_path.name)
+            raise
         except Exception:
             logger.exception("Error processing PDF: %s", pdf_path.name)
             raise
         finally:
-            self._log_paddle_gpu_fallback_alert(
-                etapa="fim do processamento",
-                include_traceback=True,
-            )
+            self.enable_template_extraction = orig_templates
+            self.enable_vlm_fallback = orig_vlm
+            self.vlm_base_url = orig_vlm_url
+            self.vlm_model = orig_vlm_model
+            if temp_images_ctx is not None:
+                try:
+                    temp_images_ctx.cleanup()
+                except OSError:
+                    logger.debug("Temp image cleanup failed", exc_info=True)
 
     # ------------------------------------------------------------------
     # Per-page processing
@@ -415,6 +456,7 @@ class KreuzbergOCREngine:
         raster_path: Optional[Path] = None,
         ocr_tuple=None,
         prior_elapsed: float = 0.0,
+        precomputed_template=None,
     ) -> Dict:
         page_num = classification.page
         page_class = classification.page_class
@@ -483,6 +525,7 @@ class KreuzbergOCREngine:
                         png_bytes=png_bytes,
                         raster_path=raster_path,
                         ocr_tuple=ocr_tuple,
+                        precomputed_template=precomputed_template,
                     )
                 )
                 page_data["device"] = self._ocr_device()
@@ -651,6 +694,7 @@ class KreuzbergOCREngine:
             "device": "GPU" if use_gpu else "CPU",
             "library": f"poppler.pdftotext+{self._ocr_library()}",
             "images": image_paths if self.config.EMBED_IMAGES_IN_MD else [],
+            "figures_count": len(image_paths),
             "has_tables": any("|" in (fig or "") for _y, _x, fig, _p in figure_entries),
             "doc_kind": classification.doc_kind,
             "images_described": images_described,
@@ -667,6 +711,7 @@ class KreuzbergOCREngine:
         png_bytes: Optional[bytes] = None,
         raster_path: Optional[Path] = None,
         ocr_tuple=None,
+        precomputed_template=None,
     ) -> Dict:
         kind = classification.doc_kind
         dpi = self._dpi_for_kind(kind, classification.subtype)
@@ -676,7 +721,6 @@ class KreuzbergOCREngine:
                 pdf_path, classification, images_dir, dpi=dpi
             )
         else:
-            png_bytes = png_bytes
             raster_path = Path(raster_path)
 
         ocr_text = ""
@@ -734,8 +778,13 @@ class KreuzbergOCREngine:
             classification.stamp.fls is None or ocr_folio >= classification.stamp.fls
         ):
             classification.stamp.fls = ocr_folio
-        if kind in FORM_KINDS and not table_mds and self.mode_config.get("backend") != "tesseract":
-            # Second pass with Tesseract for table layout
+        if (
+            kind in FORM_KINDS
+            and not table_mds
+            and self.mode_config.get("backend") != "tesseract"
+            and not self.enable_template_extraction
+        ):
+            # Second pass with Tesseract only for table layout (when templates are off)
             try:
                 ensure_tessdata(
                     self.config.TESSDATA_DIR, self.config.TESSERACT_LANGUAGES
@@ -749,13 +798,14 @@ class KreuzbergOCREngine:
                     form_kind=kind,
                     force_tesseract=True,
                 )
-                if t_tables or (t_text and len(t_text) >= len(body) * 0.6):
-                    if t_tables:
-                        table_mds = t_tables
-                        has_tables = True
-                    if t_text.strip():
+                if t_tables:
+                    table_mds = t_tables
+                    has_tables = True
+                    if t_text.strip() and not body:
                         body = t_text.strip()
-                    has_tables = has_tables or t_has
+                elif not body and t_text.strip():
+                    body = t_text.strip()
+                has_tables = has_tables or t_has
             except Exception as tess_exc:
                 logger.debug(
                     "Tesseract second pass skipped page %s: %s",
@@ -782,6 +832,7 @@ class KreuzbergOCREngine:
                     enable_vlm=self.enable_vlm_fallback,
                     vlm_base_url=self.vlm_base_url or None,
                     vlm_model=self.vlm_model or None,
+                    precomputed_template=precomputed_template,
                 )
             except Exception as struct_exc:
                 logger.warning(
@@ -925,13 +976,6 @@ class KreuzbergOCREngine:
     ):
         """Run OCR on image bytes."""
         if (
-            self._paddle_gpu is not None
-            and not force_tesseract
-            and self.mode == ProcessingMode.PADDLE_GPU
-        ):
-            return self._paddle_gpu.ocr_png_bytes(png_bytes)
-
-        if (
             not force_tesseract
             and self.mode_config.get("backend") == "rapidocr"
         ):
@@ -957,12 +1001,13 @@ class KreuzbergOCREngine:
                 raise
             # VRAM cheia (ex.: VLM no Ollama ocupando a GPU): refaz esta
             # imagem na CPU em vez de perder o texto.
-            self._gpu_oom_cpu_retries += 1
-            if self._gpu_oom_cpu_retries == 1 or self._gpu_oom_cpu_retries % 50 == 0:
+            retries = getattr(self, "_gpu_oom_cpu_retries", 0) + 1
+            self._gpu_oom_cpu_retries = retries
+            if retries == 1 or retries % 50 == 0:
                 logger.warning(
                     "GPU sem memória no PaddleOCR — OCR refeito na CPU "
                     "(%s imagem(ns) até agora). Erro: %s",
-                    self._gpu_oom_cpu_retries,
+                    retries,
                     str(exc).splitlines()[0][-200:],
                 )
             cpu_config, _ = self._build_extraction_config(
@@ -1001,19 +1046,15 @@ class KreuzbergOCREngine:
 
         ocr_config = None
         if backend == "tesseract":
-            tesseract_kwargs = {
+            tesseract_kwargs: dict[str, Any] = {
                 "language": language,
                 "enable_table_detection": prefer_tables
                 or self.mode_config.get("detect_tables", True),
             }
             # PSM 6 = assume uniform block of text (forms)
-            try:
-                tesseract_kwargs["psm"] = 6 if prefer_tables else None
-            except Exception:
-                pass
-            tesseract_config = kreuzberg.TesseractConfig(
-                **{k: v for k, v in tesseract_kwargs.items() if v is not None}
-            )
+            if prefer_tables:
+                tesseract_kwargs["psm"] = 6
+            tesseract_config = kreuzberg.TesseractConfig(**tesseract_kwargs)
             ocr_config = kreuzberg.OcrConfig(
                 backend="tesseract",
                 language=language,
@@ -1113,8 +1154,6 @@ class KreuzbergOCREngine:
             return "rapidocr+onnxruntime-gpu"
         if backend == "paddleocr":
             if self.mode == ProcessingMode.PADDLE_GPU:
-                if self._paddle_gpu is not None:
-                    return "paddleocr+onnxruntime+cuda"
                 return "kreuzberg+paddleocr+cuda"
             return "kreuzberg+paddleocr"
         return "kreuzberg+tesseract"
@@ -1158,16 +1197,11 @@ class KreuzbergOCREngine:
                 "(AccelerationConfig provider=cuda device_id=%s)",
                 self._cuda_device_id(),
             )
-            self._paddle_gpu = None
             self._paddle_native_cuda_error = None
-            self._paddle_gpu_fallback_lines = []
             return
 
-        # No OfficialPaddleGpuOcr fallback: require the ort-dynamic wheel
-        # (scripts/build_kreuzberg_gpu.sh on Linux). Windows lacks that wheel yet.
+        # Require the ort-dynamic wheel (scripts/build_kreuzberg_gpu.sh on Linux).
         self._paddle_native_cuda_error = probe_exc
-        self._paddle_gpu_fallback_lines = []
-        self._paddle_gpu = None
         raise RuntimeError(
             self._paddle_native_cuda_error_text(probe_exc, probe_cfg)
         ) from probe_exc
@@ -1247,18 +1281,6 @@ class KreuzbergOCREngine:
         ]
         return "\n".join(lines)
 
-    def _paddle_gpu_fallback_text(self) -> str:
-        """Kept for UI compatibility; native path no longer uses a GPU fallback."""
-        if not self._paddle_gpu_fallback_lines:
-            return ""
-        return "\n".join(self._paddle_gpu_fallback_lines)
-
-    def _log_paddle_gpu_fallback_alert(
-        self, *, etapa: str, include_traceback: bool = False
-    ) -> None:
-        """No-op: PaddleOCR GPU either runs natively or fails at init."""
-        return
-
     def _check_vlm_endpoint(self) -> None:
         """
         Probe the VLM once per run and disable the fallback if it is down.
@@ -1292,26 +1314,49 @@ class KreuzbergOCREngine:
         except Exception:
             return 0.0
 
+    def _local_vlm_shares_gpu(self) -> bool:
+        if not getattr(self, "enable_vlm_fallback", False):
+            return False
+        url = (getattr(self, "vlm_base_url", "") or "").strip()
+        if not url:
+            return False
+        host = (urlparse(url).hostname or "").lower()
+        return host in {"127.0.0.1", "localhost", "::1"}
+
+    def _effective_vram_gb(self) -> float:
+        try:
+            info = gpu_detector.get_gpu_info()
+            total = float(info.get("vram_gb") or 0)
+            free = float(info.get("vram_free_gb") or 0)
+        except Exception:
+            return 0.0
+        if total > 0 and free > 0:
+            if self._local_vlm_shares_gpu():
+                floor = float(getattr(self.config, "VLM_COEXIST_USED_FLOOR_GB", 9.0))
+                projected_used = max(total - free, floor)
+                return max(0.0, total - projected_used)
+            return free
+        return total
+
     def _adaptive_ocr_batch_size(self) -> int:
         configured = int(self.mode_config.get("batch_size") or 1)
         if not is_gpu_mode(self.mode):
             return 1
-        vram = self._vram_gb()
-        threshold = float(getattr(self.config, "GPU_BATCH_VRAM_GB", 8))
-        if vram < threshold:
+        budget = self._effective_vram_gb()
+        if budget < 5.0:
             return min(configured, 2)
+        if budget < 10.0:
+            return min(configured, 4)
         return max(1, configured)
 
     def _adaptive_rec_batch_num(self) -> int:
         configured = int(self.mode_config.get("rec_batch_num") or 6)
         if not self.mode_config.get("use_gpu"):
             return configured
-        vram = self._vram_gb()
-        high = float(getattr(self.config, "GPU_HIGH_VRAM_GB", 12))
-        mid = float(getattr(self.config, "GPU_BATCH_VRAM_GB", 8))
-        if vram < mid:
+        budget = self._effective_vram_gb()
+        if budget < 5.0:
             return min(configured, 4)
-        if vram < high:
+        if budget < 10.0:
             return min(configured, 8)
         return configured
 
@@ -1374,8 +1419,18 @@ class KreuzbergOCREngine:
         )
 
     @staticmethod
+    def _has_image_magic(raw: bytes) -> bool:
+        return (
+            raw.startswith(b"\x89PNG\r\n\x1a\n")
+            or raw.startswith(b"\xff\xd8")
+            or raw.startswith((b"GIF87a", b"GIF89a"))
+            or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+            or raw.startswith((b"II*\x00", b"MM\x00*", b"BM"))
+        )
+
+    @staticmethod
     def _bytes_as_png(raw: bytes) -> Optional[bytes]:
-        """Ensure PNG bytes for the VLM (pdfimages may emit jpg/ppm/tif)."""
+        """Ensure PNG bytes for the VLM (drop undecodable binary streams)."""
         if not raw:
             return None
         if raw[:8] == b"\x89PNG\r\n\x1a\n":
@@ -1392,7 +1447,7 @@ class KreuzbergOCREngine:
                 img.save(buf, format="PNG")
                 return buf.getvalue()
         except Exception:
-            return raw
+            return raw if KreuzbergOCREngine._has_image_magic(raw) else None
 
     def _structured_form_extracted(
         self, extraction_source: Optional[str], kind: Optional[str]
@@ -1567,6 +1622,16 @@ class KreuzbergOCREngine:
         if not png_bytes:
             return None
 
+        cache = getattr(self, "_vlm_describe_cache", None)
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        if cache is not None and digest in cache:
+            logger.debug(
+                "Página %s: descrição reutilizada do cache VLM (%s)",
+                page,
+                label or digest[:8],
+            )
+            return cache[digest]
+
         which = "imagem"
         if index is not None and total:
             which = f"imagem {int(index)}/{int(total)}"
@@ -1580,11 +1645,14 @@ class KreuzbergOCREngine:
         try:
             from core.vlm_ocr import describe_image
 
-            return describe_image(
+            caption = describe_image(
                 png_bytes,
                 base_url=self.vlm_base_url or None,
                 model=self.vlm_model or None,
             )
+            if caption and cache is not None:
+                cache[digest] = caption
+            return caption
         except Exception as exc:
             logger.warning(
                 "Descrição de imagem falhou (pág. %s, %s): %s",
@@ -1691,11 +1759,8 @@ class KreuzbergOCREngine:
         png_list: Sequence[bytes],
         classifications: Sequence,
     ) -> Optional[List[Tuple[str, bool, Optional[str], List[str]]]]:
-        if len(png_list) < 2 or not hasattr(kreuzberg, "batch_extract_bytes_sync"):
+        if len(png_list) < 2:
             return None
-        prefer_tables = any(
-            (c.doc_kind in FORM_KINDS) or c.force_image_ocr for c in classifications
-        )
         if self.mode_config.get("backend") == "rapidocr":
             from core.rapid_ocr import ocr_png_batch as rapid_ocr_batch
 
@@ -1703,6 +1768,11 @@ class KreuzbergOCREngine:
                 png_list,
                 rec_batch_num=self._adaptive_rec_batch_num(),
             )
+        if not hasattr(kreuzberg, "batch_extract_bytes_sync"):
+            return None
+        prefer_tables = any(
+            (c.doc_kind in FORM_KINDS) or c.force_image_ocr for c in classifications
+        )
         extraction_config, _extra_kwargs = self._build_extraction_config(
             force_ocr=True,
             prefer_tables=prefer_tables,
@@ -1736,8 +1806,6 @@ class KreuzbergOCREngine:
 
     def _can_batch_ocr(self, classifications: Sequence) -> bool:
         """True when several rasters can be OCR'd in one batch call."""
-        if self._paddle_gpu is not None:
-            return False
         if len(classifications) < 2:
             return False
         if self.mode_config.get("backend") == "rapidocr":
@@ -1753,6 +1821,9 @@ class KreuzbergOCREngine:
         page_texts: Sequence[str],
         images_dir: Path,
         prefetch: ThreadPoolExecutor,
+        progress_callback: Optional[ProgressCallback] = None,
+        total_pages: int = 0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict]:
         if self._can_batch_ocr(classifications):
             return self._process_image_page_run_batched(
@@ -1761,7 +1832,9 @@ class KreuzbergOCREngine:
                 classifications=classifications,
                 page_texts=page_texts,
                 images_dir=images_dir,
-                prefetch=prefetch,
+                progress_callback=progress_callback,
+                total_pages=total_pages,
+                cancel_event=cancel_event,
             )
         return self._process_image_page_run_pipelined(
             pdf_path=pdf_path,
@@ -1770,7 +1843,88 @@ class KreuzbergOCREngine:
             page_texts=page_texts,
             images_dir=images_dir,
             prefetch=prefetch,
+            progress_callback=progress_callback,
+            total_pages=total_pages,
+            cancel_event=cancel_event,
         )
+
+    def _emit_page_progress(
+        self,
+        progress_callback: Optional[ProgressCallback],
+        page_num: int,
+        total_pages: int,
+        page_data: Dict,
+    ) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(page_num, total_pages, page_data)
+        except Exception as cb_exc:
+            logger.debug("Progress callback error: %s", cb_exc)
+
+    def _precompute_batch_templates(
+        self,
+        *,
+        classifications: Sequence,
+        rendered: Sequence[Tuple[bytes, Path]],
+        ocr_results: Optional[Sequence[Tuple[str, bool, Optional[str], List[str]]]],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[Dict[int, Any], float]:
+        """Run CPU Tesseract template extraction concurrently across batched pages."""
+        if not self.enable_template_extraction or not ocr_results or len(classifications) < 2:
+            return {}, 0.0
+
+        jobs: List[Tuple[int, bytes, Optional[str], str]] = []
+        for i, classification in enumerate(classifications):
+            png_bytes, _raster_path = rendered[i]
+            if not png_bytes:
+                continue
+            ocr_text, _has, _lang, table_mds = ocr_results[i]
+            if not (ocr_text or "").strip() and not table_mds:
+                continue
+            body = (ocr_text or "").strip() or (classification.residual_text or "").strip()
+            kind = refine_kind(classification.doc_kind, body) or detect_doc_kind_from_text(body)
+            if (
+                kind in FORM_KINDS
+                or kind in TEMPLATE_KINDS
+                or classification.force_image_ocr
+            ):
+                jobs.append((i, png_bytes, kind, body))
+
+        if len(jobs) < 2:
+            return {}, 0.0
+
+        tesseract_available()
+        configured_workers = int(getattr(self.config, "TEMPLATE_WORKERS", 0) or 0)
+        tpl_workers = (
+            configured_workers
+            if configured_workers > 0
+            else max(1, min(len(jobs), (os.cpu_count() or 4) // 4, 6))
+        )
+        min_fill = float(getattr(self.config, "TEMPLATE_MIN_FILL_RATIO", 0.45))
+        include_details = bool(getattr(self.config, "INCLUDE_RAW_OCR_DETAILS", False))
+
+        def _run_one(item: Tuple[int, bytes, Optional[str], str]):
+            _idx, pbytes, fkind, ocr_body = item
+            return extract_with_template(
+                pbytes,
+                kind=fkind,
+                ocr_text=ocr_body,
+                min_fill_ratio=min_fill,
+                include_raw_ocr_details=include_details,
+            )
+
+        precomputed: Dict[int, Any] = {}
+        t_tpl = time.time()
+        with ThreadPoolExecutor(max_workers=tpl_workers) as pool:
+            futures = [pool.submit(_run_one, item) for item in jobs]
+            for (i, _pbytes, _fkind, _body), fut in zip(jobs, futures):
+                _check_cancelled(cancel_event)
+                try:
+                    precomputed[i] = fut.result()
+                except Exception:
+                    precomputed[i] = None
+        return precomputed, time.time() - t_tpl
 
     def _process_image_page_run_batched(
         self,
@@ -1780,29 +1934,31 @@ class KreuzbergOCREngine:
         classifications: Sequence,
         page_texts: Sequence[str],
         images_dir: Path,
-        prefetch: ThreadPoolExecutor,
+        progress_callback: Optional[ProgressCallback] = None,
+        total_pages: int = 0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict]:
         rendered: List[Tuple[bytes, Path]] = []
         render_elapsed: List[float] = []
-        next_future = None
-        for i, classification in enumerate(classifications):
-            t_render = time.time()
-            if next_future is not None:
-                png_bytes, raster_path = next_future.result()
-            else:
-                png_bytes, raster_path = self._render_classified_raster(
-                    pdf_path, classification, images_dir
+        render_workers = min(4, max(1, len(classifications)))
+        with ThreadPoolExecutor(max_workers=render_workers) as render_pool:
+            t_start = time.time()
+            futures = [
+                render_pool.submit(
+                    self._render_classified_raster,
+                    pdf_path,
+                    classification,
+                    images_dir,
                 )
-            render_elapsed.append(time.time() - t_render)
-            rendered.append((png_bytes, raster_path))
-            if i + 1 < len(classifications):
-                nxt = classifications[i + 1]
-                next_future = prefetch.submit(
-                    self._render_classified_raster, pdf_path, nxt, images_dir
-                )
-            else:
-                next_future = None
+                for classification in classifications
+            ]
+            for fut in futures:
+                _check_cancelled(cancel_event)
+                t0 = time.time()
+                rendered.append(fut.result())
+                render_elapsed.append(max(0.0, time.time() - max(t0, t_start)))
 
+        _check_cancelled(cancel_event)
         t_ocr = time.time()
         ocr_results = self._ocr_png_batch(
             [png for png, _path in rendered], classifications
@@ -1814,23 +1970,40 @@ class KreuzbergOCREngine:
             else 0.0
         )
 
+        precomputed, tpl_elapsed = self._precompute_batch_templates(
+            classifications=classifications,
+            rendered=rendered,
+            ocr_results=ocr_results,
+            cancel_event=cancel_event,
+        )
+        tpl_share = (tpl_elapsed / len(precomputed)) if precomputed else 0.0
+
         pages: List[Dict] = []
+        total = total_pages or len(classifications)
         for i, classification in enumerate(classifications):
+            _check_cancelled(cancel_event)
             png_bytes, raster_path = rendered[i]
             ocr_tuple = ocr_results[i] if ocr_results else None
-            prior = render_elapsed[i] + (ocr_share if ocr_tuple is not None else 0.0)
-            pages.append(
-                self._process_classified_page(
-                    pdf_path=pdf_path,
-                    processo=processo,
-                    classification=classification,
-                    raw_text=self._page_raw_text(page_texts, classification.page),
-                    images_dir=images_dir,
-                    png_bytes=png_bytes,
-                    raster_path=raster_path,
-                    ocr_tuple=ocr_tuple,
-                    prior_elapsed=prior,
-                )
+            prior = (
+                render_elapsed[i]
+                + (ocr_share if ocr_tuple is not None else 0.0)
+                + (tpl_share if i in precomputed else 0.0)
+            )
+            page_data = self._process_classified_page(
+                pdf_path=pdf_path,
+                processo=processo,
+                classification=classification,
+                raw_text=self._page_raw_text(page_texts, classification.page),
+                images_dir=images_dir,
+                png_bytes=png_bytes,
+                raster_path=raster_path,
+                ocr_tuple=ocr_tuple,
+                prior_elapsed=prior,
+                precomputed_template=precomputed.get(i),
+            )
+            pages.append(page_data)
+            self._emit_page_progress(
+                progress_callback, classification.page, total, page_data
             )
         return pages
 
@@ -1843,11 +2016,16 @@ class KreuzbergOCREngine:
         page_texts: Sequence[str],
         images_dir: Path,
         prefetch: ThreadPoolExecutor,
+        progress_callback: Optional[ProgressCallback] = None,
+        total_pages: int = 0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict]:
         """Rasterize the next page while OCR runs on the current one."""
         pages: List[Dict] = []
+        total = total_pages or len(classifications)
         next_future = None
         for i, classification in enumerate(classifications):
+            _check_cancelled(cancel_event)
             t_render = time.time()
             if next_future is not None:
                 png_bytes, raster_path = next_future.result()
@@ -1865,24 +2043,24 @@ class KreuzbergOCREngine:
             else:
                 next_future = None
 
-            pages.append(
-                self._process_classified_page(
-                    pdf_path=pdf_path,
-                    processo=processo,
-                    classification=classification,
-                    raw_text=self._page_raw_text(page_texts, classification.page),
-                    images_dir=images_dir,
-                    png_bytes=png_bytes,
-                    raster_path=raster_path,
-                    ocr_tuple=None,
-                    prior_elapsed=render_elapsed,
-                )
+            page_data = self._process_classified_page(
+                pdf_path=pdf_path,
+                processo=processo,
+                classification=classification,
+                raw_text=self._page_raw_text(page_texts, classification.page),
+                images_dir=images_dir,
+                png_bytes=png_bytes,
+                raster_path=raster_path,
+                ocr_tuple=None,
+                prior_elapsed=render_elapsed,
+            )
+            pages.append(page_data)
+            self._emit_page_progress(
+                progress_callback, classification.page, total, page_data
             )
         return pages
 
     def _signature_lines_from_raw(self, raw_text: str) -> List[str]:
-        import re
-
         lines = []
         for match in re.finditer(
             r"(?mi)^\s*Documento assinado eletronicamente por .+?$",

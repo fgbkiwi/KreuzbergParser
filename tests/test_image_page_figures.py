@@ -396,6 +396,20 @@ class ImagePageFigureTests(unittest.TestCase):
             )
         )
 
+    def test_maybe_describe_image_caches_duplicate_bytes(self):
+        engine = _engine()
+        engine._vlm_describe_cache = {}
+        with patch("core.vlm_ocr.describe_image", return_value="logo repetido") as describe:
+            first = engine._maybe_describe_image(PNG, page=1, label="fig1.png")
+            second = engine._maybe_describe_image(PNG, page=2, label="fig2.png")
+        self.assertEqual(first, "logo repetido")
+        self.assertEqual(second, "logo repetido")
+        describe.assert_called_once()
+
+    def test_bytes_as_png_rejects_undecodable_jb2e_bytes(self):
+        raw_jb2e = b"\x00\x00\x00\x00\x30\x01\x00\x00\x00\x13" + b"\xab" * 32
+        self.assertIsNone(KreuzbergOCREngine._bytes_as_png(raw_jb2e))
+
 
 class DescriptionHeadingTests(unittest.TestCase):
     def test_single_heading_stays_unnumbered(self):

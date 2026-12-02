@@ -50,6 +50,7 @@ class MarkdownConverter:
 
     def convert_to_markdown(self, result_data: Dict, output_path: str) -> str:
         output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         md_content = self._build_markdown_content(result_data, output_path.parent)
         self.last_token_count = self._count_markdown_tokens(md_content)
         if self.last_token_count is not None and self.config.INCLUDE_STATISTICS:
@@ -86,8 +87,9 @@ class MarkdownConverter:
         return md_content[: line_end + 1] + block + "\n" + md_content[line_end + 1 :]
 
     def _build_markdown_content(
-        self, result_data: Dict, md_parent: Path
+        self, result_data: Dict, md_parent: Optional[Path] = None
     ) -> str:
+        _ = md_parent
         lines: List[str] = []
 
         pages = list(result_data.get("pages", []))
@@ -161,8 +163,11 @@ class MarkdownConverter:
     def _build_metadata_section(self, metadata: Dict, stats: Dict) -> List[str]:
         lines = ["## Metadados do Documento", ""]
 
+        mode_val = metadata.get("mode", "N/A")
+        if hasattr(mode_val, "value"):
+            mode_val = mode_val.value
         lines.append(f"- **Total de páginas**: {metadata.get('total_pages', 0)}")
-        lines.append(f"- **Modo de processamento**: {metadata.get('mode', 'N/A')}")
+        lines.append(f"- **Modo de processamento**: {mode_val}")
         lines.append(f"- **Engine OCR**: {metadata.get('backend', 'N/A')}")
 
         processing_time = metadata.get("processing_time", 0) or 0

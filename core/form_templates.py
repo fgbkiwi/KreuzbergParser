@@ -17,6 +17,7 @@ from core.form_layout import (
     grid_to_html,
     group_lines,
     line_text_in_x_range,
+    merge_word_lists,
     normalize_ocr_text,
     ocr_words,
     rows_to_html,
@@ -66,6 +67,17 @@ class ExtractionResult:
     reason: str = ""
 
 
+def _resolve_include_raw_details(include_raw_ocr_details: Optional[bool]) -> bool:
+    if include_raw_ocr_details is not None:
+        return bool(include_raw_ocr_details)
+    try:
+        from config import Config
+
+        return bool(getattr(Config, "INCLUDE_RAW_OCR_DETAILS", False))
+    except Exception:
+        return False
+
+
 def try_structured_extraction(
     png_bytes: bytes,
     *,
@@ -75,10 +87,21 @@ def try_structured_extraction(
     enable_vlm: bool = False,
     vlm_base_url: Optional[str] = None,
     vlm_model: Optional[str] = None,
+    include_raw_ocr_details: Optional[bool] = None,
+    precomputed_template: Optional[ExtractionResult] = None,
 ) -> Optional[ExtractionResult]:
     """Template first; optional VLM fallback. Returns None if both fail."""
-    result = extract_with_template(
-        png_bytes, kind=kind, ocr_text=ocr_text, min_fill_ratio=min_fill_ratio
+    include_details = _resolve_include_raw_details(include_raw_ocr_details)
+    result = (
+        precomputed_template
+        if precomputed_template is not None
+        else extract_with_template(
+            png_bytes,
+            kind=kind,
+            ocr_text=ocr_text,
+            min_fill_ratio=min_fill_ratio,
+            include_raw_ocr_details=include_details,
+        )
     )
     if result and result.ok:
         return result
@@ -95,7 +118,8 @@ def try_structured_extraction(
             logger.warning("VLM fallback failed: %s", exc)
             vlm_md = None
         if vlm_md and vlm_md.strip():
-            wrapped = _with_ocr_details(vlm_md.strip(), ocr_text)
+            body = vlm_md.strip()
+            wrapped = _with_ocr_details(body, ocr_text) if include_details else body
             return ExtractionResult(
                 kind=kind or detect_form_kind(vlm_md, kind) or "unknown",
                 markdown=wrapped,
@@ -108,15 +132,49 @@ def try_structured_extraction(
     return result
 
 
+def _run_template_extractor(
+    resolved: str,
+    lines: List[Line],
+    words: Sequence[Word],
+    png_bytes: bytes,
+    plain: str,
+) -> ExtractionResult:
+    if resolved == "trct":
+        return _extract_trct(lines, words, png_bytes, plain)
+    if resolved == "ficha_registro":
+        return _extract_ficha(lines, words, png_bytes, plain)
+    if resolved == "recibo":
+        return _extract_recibo(lines, words, png_bytes, plain)
+    if resolved == "fgts":
+        return _extract_fgts(lines, words, png_bytes, plain)
+    return _extract_generic_kv(lines, resolved, plain)
+
+
 def extract_with_template(
     png_bytes: bytes,
     *,
     kind: Optional[str] = None,
     ocr_text: str = "",
     min_fill_ratio: float = 0.45,
+    include_raw_ocr_details: Optional[bool] = None,
 ) -> Optional[ExtractionResult]:
-    words = ocr_words(png_bytes)
-    plain = normalize_ocr_text(ocr_text or words_to_plain_text(words))
+    include_details = _resolve_include_raw_details(include_raw_ocr_details)
+    plain_hint = normalize_ocr_text(ocr_text)
+    if plain_hint or kind:
+        prelim_kind = detect_form_kind(plain_hint, kind)
+        if not prelim_kind or prelim_kind not in TEMPLATE_KINDS:
+            return ExtractionResult(
+                kind=prelim_kind or kind or "",
+                markdown="",
+                source="template",
+                ok=False,
+                fill_ratio=0.0,
+                reason="unknown_kind",
+            )
+
+    # Single-pass PSM 6 first; run PSM 11 only when PSM 6 fails min_fill_ratio.
+    words = ocr_words(png_bytes, psms=(6,))
+    plain = plain_hint or normalize_ocr_text(words_to_plain_text(words))
     resolved = detect_form_kind(plain, kind)
     if not resolved or resolved not in TEMPLATE_KINDS:
         return ExtractionResult(
@@ -127,8 +185,13 @@ def extract_with_template(
             fill_ratio=0.0,
             reason="unknown_kind",
         )
-    if not words and not plain:
-        return ExtractionResult(
+
+    if words or plain:
+        lines = group_lines(words) if words else _lines_from_plain(plain)
+        result = _run_template_extractor(resolved, lines, words, png_bytes, plain)
+        result.ok = result.fill_ratio >= min_fill_ratio and bool(result.markdown.strip())
+    else:
+        result = ExtractionResult(
             kind=resolved,
             markdown="",
             source="template",
@@ -137,21 +200,27 @@ def extract_with_template(
             reason="empty_ocr",
         )
 
-    lines = group_lines(words) if words else _lines_from_plain(plain)
-    if resolved == "trct":
-        result = _extract_trct(lines, words, png_bytes, plain)
-    elif resolved == "ficha_registro":
-        result = _extract_ficha(lines, words, png_bytes, plain)
-    elif resolved == "recibo":
-        result = _extract_recibo(lines, words, png_bytes, plain)
-    elif resolved == "fgts":
-        result = _extract_fgts(lines, words, png_bytes, plain)
-    else:
-        result = _extract_generic_kv(lines, resolved, plain)
+    if not result.ok:
+        extra_words = ocr_words(png_bytes, psms=(11,))
+        if extra_words:
+            merged = merge_word_lists(words, extra_words)
+            merged_plain = plain_hint or normalize_ocr_text(words_to_plain_text(merged))
+            merged_lines = group_lines(merged)
+            retry = _run_template_extractor(
+                resolved, merged_lines, merged, png_bytes, merged_plain
+            )
+            retry.ok = retry.fill_ratio >= min_fill_ratio and bool(
+                retry.markdown.strip()
+            )
+            if retry.ok or (
+                retry.fill_ratio > result.fill_ratio
+                or (not result.markdown.strip() and retry.markdown.strip())
+            ):
+                result = retry
+                plain = merged_plain
 
-    if result.markdown:
+    if result.markdown and include_details:
         result.markdown = _with_ocr_details(result.markdown, plain)
-    result.ok = result.fill_ratio >= min_fill_ratio and bool(result.markdown.strip())
     if not result.ok and not result.reason:
         result.reason = f"fill_ratio={result.fill_ratio:.2f}<{min_fill_ratio:.2f}"
     return result
