@@ -402,6 +402,11 @@ if (-not (Test-Path (Join-Path $pkgsOut "rich"))) {
     exit 1
 }
 Write-Host "  Verificacao Flet/rich OK" -ForegroundColor Gray
+# Sem o plugin o tiktoken nao encontra o encoding cl100k_base (contagem OpenAI).
+if (-not (Test-Path (Join-Path $pkgsOut "tiktoken_ext\openai_public.py"))) {
+    Write-Error "Plugin 'tiktoken_ext' ausente em $pkgsOut. Rode .\scripts\update_deps.ps1 -Sync"
+    exit 1
+}
 # Sem estas DLLs o ORT cai para CPU em silencio nos modos GPU.
 foreach ($cudaDll in @("nvidia\cudnn\bin\cudnn64_9.dll", "nvidia\cu13\bin\x86_64\cublas64_13.dll")) {
     if (-not (Test-Path (Join-Path $pkgsOut $cudaDll))) {
