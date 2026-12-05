@@ -601,21 +601,29 @@ class KreuzbergOCREngine:
         figure_entries: List[Tuple[float, float, str, str]] = []
         images_described = 0
 
-        saved = extract_page_images_to_dir(
-            pdf_path,
-            classification.page,
-            images_dir,
-            prefix="hybrid",
-            skip_logos=True,
-            page_images=classification.images,
-        )
         layout = (self._layouts or {}).get(classification.page)
-        info_by_num = {img.num: img for img in (classification.images or [])}
+        if self._figures_already_in_native_text(classification, layout):
+            # Todas as figuras já estão cobertas pelo texto nativo (ex.: marca
+            # d'água atrás da petição). Extrair e OCR só repetiriam o texto.
+            logger.debug(
+                "Página %s: figuras cobertas pelo texto nativo; OCR ignorado",
+                classification.page,
+            )
+            saved = []
+        else:
+            saved = extract_page_images_to_dir(
+                pdf_path,
+                classification.page,
+                images_dir,
+                prefix="hybrid",
+                skip_logos=True,
+                page_images=classification.images,
+            )
 
         for path in saved:
             if path.stat().st_size < 3000:
                 continue
-            info = self._image_info_for_path(path, info_by_num)
+            info = self._image_info_for_path(path, classification.images)
             if info is not None and (
                 info.is_logo_or_icon() or info.is_banner_or_footer_image()
             ):
@@ -625,6 +633,20 @@ class KreuzbergOCREngine:
 
                 if _file_looks_like_logo(path):
                     continue
+            fig_rect = None
+            if info is not None and info.y is not None:
+                fig_rect = LayoutRect(
+                    x=float(info.x or 0),
+                    y=float(info.y),
+                    width=float(info.display_width or info.width or 0),
+                    height=float(info.display_height or info.height or 0),
+                )
+            if fig_rect is not None and native_text_covers_rect(layout, fig_rect):
+                # O texto nativo já cobre a figura; o OCR só repetiria.
+                continue
+            if self._figure_is_native_text_line(info, body):
+                # Faixa da altura de uma linha: o texto nativo já a contém.
+                continue
             image_paths.append(str(path))
             ocr_text = ""
             table_mds: List[str] = []
@@ -642,17 +664,6 @@ class KreuzbergOCREngine:
                 has_tables = False
                 ocr_text = ""
                 table_mds = []
-
-            fig_rect = None
-            if info is not None and info.y is not None:
-                fig_rect = LayoutRect(
-                    x=float(info.x or 0),
-                    y=float(info.y),
-                    width=float(info.display_width or info.width or 0),
-                    height=float(info.display_height or info.height or 0),
-                )
-            if fig_rect is not None and native_text_covers_rect(layout, fig_rect):
-                continue
 
             if self._ocr_text_is_usable(ocr_text):
                 if is_duplicate_figure_text(ocr_text, body):
@@ -1381,13 +1392,55 @@ class KreuzbergOCREngine:
             return True
         return False
 
-    def _image_info_for_path(self, path: Path, info_by_num: Dict):
+    @staticmethod
+    def _figure_is_native_text_line(img, body: str) -> bool:
+        """Imagem desenhada com a altura de uma linha sobre texto nativo."""
+        height = getattr(img, "display_height", None) if img is not None else None
+        return height is not None and 0 < height <= 28 and len(body) >= 200
+
+    def _figures_already_in_native_text(self, classification, layout) -> bool:
+        """True when every content figure sits under text the native layer has."""
+        if layout is None:
+            return False
+        figures = [
+            img
+            for img in (classification.content_images or [])
+            if img.is_content_figure()
+        ]
+        if not figures:
+            return False
+        body = (classification.residual_text or "").strip()
+        for img in figures:
+            if self._figure_is_native_text_line(img, body):
+                continue
+            if img.y is None:
+                return False
+            rect = LayoutRect(
+                x=float(img.x or 0),
+                y=float(img.y),
+                width=float(img.display_width or img.width or 0),
+                height=float(img.display_height or img.height or 0),
+            )
+            if rect.width <= 0 or rect.height <= 0:
+                return False
+            if not native_text_covers_rect(layout, rect):
+                return False
+        return True
+
+    def _image_info_for_path(self, path: Path, images):
         from core.page_classifier import _image_index_from_name
 
         idx = _image_index_from_name(path)
         if idx is None:
             return None
-        return info_by_num.get(idx) or info_by_num.get(idx + 1)
+        imgs = list(images or [])
+        positioned = {
+            img.stream_index: img for img in imgs if img.stream_index >= 0
+        }
+        if positioned:
+            return positioned.get(idx)
+        by_num = {img.num: img for img in imgs}
+        return by_num.get(idx) or by_num.get(idx + 1)
 
     def _ocr_text_is_usable(self, text: Optional[str]) -> bool:
         """True when OCR has real content beyond PJe stamps / watermarks.
@@ -1490,7 +1543,6 @@ class KreuzbergOCREngine:
             )
             return None
 
-        info_by_num = {img.num: img for img in (classification.images or [])}
         figures: List[Tuple[float, float, int, Path]] = []
         for order, path in enumerate(saved):
             try:
@@ -1498,7 +1550,7 @@ class KreuzbergOCREngine:
                     continue
             except OSError:
                 continue
-            info = self._image_info_for_path(path, info_by_num)
+            info = self._image_info_for_path(path, classification.images)
             if info is not None and (
                 info.is_logo_or_icon() or info.is_banner_or_footer_image()
             ):

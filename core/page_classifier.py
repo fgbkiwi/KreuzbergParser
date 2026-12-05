@@ -48,6 +48,14 @@ LOGO_MAX_AREA = 25_000
 # Meaningful content figure (screenshots, petition frames)
 MEDIUM_FIGURE_MIN_AREA = 40_000
 MEDIUM_FIGURE_MIN_HEIGHT = 200
+# Scan bitonal de página inteira com fluxo comprimido minúsculo: página em
+# branco (o PJe grava um CCITT vazio atrás do carimbo). Página com texto
+# esparso já passa de ~1,5 KB; o corte fica no aglomerado das páginas vazias.
+BLANK_PAGE_MAX_BYTES = 1024
+# Scan bitonal esparso (poucas linhas): se o pdftotext já trouxe o mesmo
+# conteúdo, o OCR só repetiria. Acima disso a página pode ter corpo real
+# mesmo com um residual limpo só de cabeçalho.
+SPARSE_SCAN_MAX_BYTES = 8192
 
 
 @dataclass
@@ -59,6 +67,10 @@ class PageImageInfo:
     height: int
     encoding: str
     object_id: str = ""
+    bpc: int = 8
+    compressed_bytes: Optional[int] = None
+    # Posição do arquivo extraído pelo pdfimages (inclui máscaras). -1 = desconhecida.
+    stream_index: int = -1
     x: Optional[float] = None
     y: Optional[float] = None
     display_width: Optional[float] = None
@@ -149,6 +161,34 @@ class PageImageInfo:
 
     def is_full_page_scan(self) -> bool:
         return self.width >= A4_SCAN_MIN_WIDTH and self.height >= A4_SCAN_MIN_HEIGHT
+
+    def is_blank_page_image(self) -> bool:
+        """Scan bitonal de página inteira com fluxo minúsculo: página vazia."""
+        if self.bpc != 1 or not self.is_full_page_scan():
+            return False
+        size = self.compressed_bytes
+        return size is not None and 0 <= size <= BLANK_PAGE_MAX_BYTES
+
+    def is_sparse_full_page_scan(self) -> bool:
+        """Scan bitonal de página inteira com pouco conteúdo (algumas linhas)."""
+        if self.bpc != 1 or not self.is_full_page_scan():
+            return False
+        size = self.compressed_bytes
+        return (
+            size is not None
+            and BLANK_PAGE_MAX_BYTES < size <= SPARSE_SCAN_MAX_BYTES
+        )
+
+    def is_text_line_slice(self) -> bool:
+        """Uma linha de texto gravada como JPEG (marca d'água / exportação).
+
+        Não é cartão nem foto: a faixa do gov.br passa de ~50 px de altura.
+        """
+        return (
+            self.width >= 600
+            and 0 < self.height <= 48
+            and self.width > self.height * 8
+        )
 
     def is_content_figure(self) -> bool:
         if self.is_logo_or_icon():
@@ -492,6 +532,59 @@ _RESIDUAL_PT_HINTS = (
 )
 
 
+_SPARSE_RESIDUAL_FLUFF_RE = re.compile(
+    r"(?is)(?:Assinado eletronicamente por:.*?(?=\n\n|\Z)"
+    r"|https?://\S+"
+    r"|Número do (?:processo|documento)\s*:.*"
+    r"|\bID\.\s*\S+\s*-\s*Pág\.\s*\d+)"
+)
+
+
+def residual_has_clean_content(residual_text: str, *, min_alnum: int = 12) -> bool:
+    """True when residual (beyond PJe fluff) looks like real text, not soup."""
+    text = _SPARSE_RESIDUAL_FLUFF_RE.sub(" ", residual_text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return False
+    alnum = sum(1 for c in text if c.isalnum())
+    if alnum < min_alnum:
+        return False
+    nonspace = sum(1 for c in text if not c.isspace())
+    if nonspace == 0 or (alnum / nonspace) < 0.70:
+        return False
+    weird = sum(
+        1
+        for c in text
+        if not (c.isalnum() or c.isspace() or c in "./\\-–—ºª°,;:()[]'")
+    )
+    if weird / max(1, len(text)) > 0.12:
+        return False
+    if re.search(r"[A-Za-zÀ-ÿ]{3,}", text):
+        return True
+    return bool(re.search(r"\d{5,}", text))
+
+
+def residual_covers_sparse_scan(
+    residual_text: str,
+    content_images: Sequence[PageImageInfo],
+) -> bool:
+    """True when every content figure is a sparse scan already in the text layer."""
+    if not content_images:
+        return False
+    if not all(img.is_sparse_full_page_scan() for img in content_images):
+        return False
+    if not residual_has_clean_content(residual_text):
+        return False
+    # Evita cabeçalho limpo ("PODER JUDICIÁRIO…") sobre scan com corpo real:
+    # o residual precisa ser plausível para o tamanho comprimido da imagem.
+    cleaned = _SPARSE_RESIDUAL_FLUFF_RE.sub(" ", residual_text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    alnum = sum(1 for c in cleaned if c.isalnum())
+    max_size = max(int(img.compressed_bytes or 0) for img in content_images)
+    min_alnum = max(12, (max_size - BLANK_PAGE_MAX_BYTES) // 120)
+    return alnum >= min_alnum
+
+
 def residual_text_is_usable(residual_text: str, min_chars: int = 200) -> bool:
     """
     True when pdftotext residual looks like real document text.
@@ -531,6 +624,17 @@ def pdfimages_available() -> bool:
     return poppler_tool("pdfimages") is not None
 
 
+def _parse_size_token(token: str) -> Optional[int]:
+    """`296B` / `94.0K` / `1.5M` → bytes. `-` e lixo viram None."""
+    raw = (token or "").strip()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([BKM])", raw, flags=re.IGNORECASE)
+    if not match:
+        return None
+    value = float(match.group(1))
+    scale = {"B": 1, "K": 1024, "M": 1024 * 1024}[match.group(2).upper()]
+    return int(value * scale)
+
+
 def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
     """Parse `pdfimages -list` into PageImageInfo rows (skips soft masks)."""
     pdf_path = Path(pdf_path)
@@ -550,6 +654,8 @@ def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
         return []
 
     images: List[PageImageInfo] = []
+    current_page: Optional[int] = None
+    row_in_page = 0
     for line in output.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("page") or stripped.startswith("-"):
@@ -563,13 +669,24 @@ def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
             img_type = parts[2].lower()
             width = int(parts[3])
             height = int(parts[4])
+            bpc = int(parts[7]) if len(parts) > 7 else 0
             encoding = parts[8].lower() if len(parts) > 8 else ""
             object_id = parts[10] if len(parts) > 10 else ""
         except (ValueError, IndexError):
             continue
 
-        if img_type in {"smask", "mask"}:
+        if page != current_page:
+            current_page = page
+            row_in_page = 0
+        stream_index = row_in_page
+        row_in_page += 1
+        # Máscaras e stencils viram arquivo na extração, mas não são conteúdo.
+        if img_type in {"smask", "mask", "stencil"}:
             continue
+
+        compressed = None
+        if parts[-1].endswith("%") or parts[-1] == "-":
+            compressed = _parse_size_token(parts[-2])
 
         images.append(
             PageImageInfo(
@@ -580,6 +697,9 @@ def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
                 height=height,
                 encoding=encoding,
                 object_id=object_id,
+                bpc=bpc,
+                compressed_bytes=compressed,
+                stream_index=stream_index,
             )
         )
     return images
@@ -664,25 +784,35 @@ def extract_page_images_to_dir(
     if not skip_logos:
         return saved
 
-    by_num = {img.num: img for img in (page_images or [])}
+    page_images = list(page_images or [])
+    by_stream = {img.stream_index: img for img in page_images if img.stream_index >= 0}
+    by_num = {img.num: img for img in page_images}
+    use_stream = bool(by_stream)
     meaningful: List[Path] = []
     for path in saved:
-        skip = False
-        if path.stat().st_size < 2048:
-            skip = True
+        idx = _image_index_from_name(path)
+        info = None
+        is_mask_file = False
+        if use_stream:
+            if idx is not None and idx not in by_stream:
+                # O pdfimages numera máscaras e stencils, que não têm imagem
+                # de conteúdo nessa posição do fluxo.
+                is_mask_file = True
+            elif idx is not None:
+                info = by_stream.get(idx)
         else:
-            idx = _image_index_from_name(path)
             info = by_num.get(idx) if idx is not None else None
             if info is None and idx is not None:
                 info = by_num.get(idx + 1)
-            if info is not None and (
-                info.is_logo_or_icon()
-                or info.is_banner_or_footer_image()
-                or not info.is_content_figure()
-            ):
-                skip = True
-            elif info is None and _file_looks_like_logo(path):
-                skip = True
+        skip = is_mask_file or path.stat().st_size < 2048
+        if not skip and info is not None and (
+            info.is_logo_or_icon()
+            or info.is_banner_or_footer_image()
+            or not info.is_content_figure()
+        ):
+            skip = True
+        if not skip and info is None and _file_looks_like_logo(path):
+            skip = True
         if skip:
             try:
                 path.unlink(missing_ok=True)
@@ -759,7 +889,16 @@ def classify_page(
     overlay_only = residual_is_overlay_only(residual_text, residual_native_chars)
 
     all_imgs = list(page_images)
-    content_images = [img for img in all_imgs if img.is_content_figure()]
+    has_blank_scan = any(img.is_blank_page_image() for img in all_imgs)
+    content_images = [
+        img
+        for img in all_imgs
+        if (
+            img.is_content_figure()
+            and not img.is_blank_page_image()
+            and not img.is_text_line_slice()
+        )
+    ]
     strip_count = _count_horizontal_strips(all_imgs)
     has_full_page = any(img.is_full_page_scan() for img in content_images)
     has_content_figures = bool(content_images)
@@ -776,8 +915,16 @@ def classify_page(
     _ = is_petition_like  # kept for API compat; usable text + figures is always hybrid
     if force_image_ocr and not usable_residual:
         page_class = "image_page"
+    elif overlay_only and has_blank_scan and not has_content_figures:
+        # Carimbo sobre um scan bitonal vazio: não há texto a recuperar e o
+        # OCR+VLM gastaria segundos para descrever uma página em branco.
+        page_class = "native"
+    elif residual_covers_sparse_scan(residual_text, content_images):
+        # Scan esparso (ex.: só o número AIRR) cuja camada de texto já traz
+        # o mesmo conteúdo — OCR pela GPU só repetiria o pdftotext.
+        page_class = "native"
     elif overlay_only:
-        # Either overlay+figures (scanned/photo) or no text/figures (blank/vector form)
+        # Either overlay+figures (scanned/photo) or no text/figures (vector form)
         page_class = "image_page"
     elif usable_residual:
         page_class = "hybrid" if has_content_figures else "native"

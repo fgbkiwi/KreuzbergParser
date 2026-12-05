@@ -204,8 +204,11 @@ def _format_recibo(text: str, *, include_raw_ocr_details: bool = False) -> str:
     """Try to rebuild vencimentos/descontos as a markdown table."""
     lines = [ln.rstrip() for ln in text.splitlines()]
     table_rows: List[Tuple[str, str, str, str]] = []
+    # Tokens limitados: o `.+?` com os dois valores opcionais retrocedia de
+    # forma exponencial em linhas do pdftotext cheias de espaços (contracheque).
+    # Um único valor no fim cai no grupo de descontos, como no padrão antigo.
     row_re = re.compile(
-        r"^(\d{3,4})\s+(.+?)\s+([\d.,]+)?\s+([\d.,]+)?\s*$"
+        r"^(\d{3,4})\s+(\S+(?:\s+\S+){0,30}?)\s+(?:([\d.,]+)\s+)?([\d.,]+)\s*$"
     )
     for line in lines:
         stripped = line.strip()

@@ -410,6 +410,79 @@ class ImagePageFigureTests(unittest.TestCase):
         raw_jb2e = b"\x00\x00\x00\x00\x30\x01\x00\x00\x00\x13" + b"\xab" * 32
         self.assertIsNone(KreuzbergOCREngine._bytes_as_png(raw_jb2e))
 
+    def test_hybrid_skips_extraction_when_native_text_covers_figures(self):
+        from core.page_layout import LayoutRect, PageLayout
+
+        img = _image(150, x=10, y=0, width=1653, height=2339, page=3)
+        img.stream_index = 0
+        img.display_width = 575
+        img.display_height = 822
+        classification = _classification([img], page=3)
+        classification.page_class = "hybrid"
+        classification.residual_text = "texto da peticao com marca d'agua " * 8
+        self.engine._layouts = {
+            3: PageLayout(
+                page=3,
+                width=595,
+                height=842,
+                text_blocks=[
+                    LayoutRect(x=40, y=80, width=400, height=14, text="A" * 80)
+                ],
+            )
+        }
+        self._patch_extract([self._write("should-not-be-read.jpg")])
+        result = self.engine._process_hybrid_page(
+            self.images_dir / "doc.pdf",
+            classification,
+            self.images_dir,
+            "",
+        )
+        self.assertEqual(self.extract_calls, [])
+        self.assertEqual(self.calls, [])
+        self.assertIn("texto da peticao", result["text"])
+        self.assertNotIn("Descrição da imagem", result["text"])
+
+    def test_hybrid_still_ocrs_figure_outside_native_text(self):
+        img = _image(1, x=300, y=600, page=3)
+        classification = _classification([img], page=3)
+        classification.page_class = "hybrid"
+        classification.residual_text = "corpo da peticao"
+        self.engine._layouts = {}
+        saved = self._write("hybrid_0003-000.jpg", size=8000)
+        self.ocr_by_name[saved.name] = FIGURE_TEXT
+        self._patch_extract([saved])
+        result = self.engine._process_hybrid_page(
+            self.images_dir / "doc.pdf",
+            classification,
+            self.images_dir,
+            "",
+        )
+        self.assertEqual(len(self.extract_calls), 1)
+        self.assertEqual(self.calls, [])
+        self.assertIn("Receituario", result["text"])
+
+    def test_hybrid_skips_ocr_of_single_line_images(self):
+        img = _image(0, x=40, y=200, page=3)
+        img.display_height = 12
+        img.stream_index = 0
+        classification = _classification([img], page=3)
+        classification.page_class = "hybrid"
+        classification.residual_text = "texto nativo da peticao " * 20
+        self.engine._layouts = {}
+        saved = self._write("hybrid_0003-000.jpg", size=8000)
+        self.ocr_by_name[saved.name] = FIGURE_TEXT
+        self._patch_extract([saved])
+        result = self.engine._process_hybrid_page(
+            self.images_dir / "doc.pdf",
+            classification,
+            self.images_dir,
+            "",
+        )
+        self.assertEqual(len(self.extract_calls), 1)
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("Receituario", result["text"])
+        self.assertIn("texto nativo da peticao", result["text"])
+
 
 class DescriptionHeadingTests(unittest.TestCase):
     def test_single_heading_stays_unnumbered(self):

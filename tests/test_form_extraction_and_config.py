@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,21 @@ from core.labor_forms import format_labor_document
 from core.markdown_converter import MarkdownConverter
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+class ReciboFormatTests(unittest.TestCase):
+    def test_recibo_rows_stay_correct_and_long_lines_stay_fast(self):
+        one_amount = "010" + " VENCIMENTO PADRAO-VP" + " " * 80 + "2.599,51"
+        two_amounts = "011" + " ADICIONAL POR MERITO" + " " * 40 + "10,00" + " " * 8 + "20,00"
+        padded = "765" + " CASSI PLANO DE SAUDE" + " " * 4000
+        text = "\n".join([one_amount, two_amounts, padded])
+        started = time.perf_counter()
+        out = format_labor_document(text, "recibo")
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.05)
+        self.assertIn("| 010 | VENCIMENTO PADRAO-VP |  | 2.599,51 |", out)
+        self.assertIn("| 011 | ADICIONAL POR MERITO | 10,00 | 20,00 |", out)
+        self.assertNotIn("765", out)
 
 
 class ConfigStrEnumTests(unittest.TestCase):
