@@ -36,7 +36,7 @@ Verdadeiro só se **todas** as condições abaixo valem. O piso de caracteres é
    - o texto contém um indício de português jurídico (`parágrafo`, `cláusula`, `empregado`, `empresa`, `trabalho`, `convenção`, `contrato`, `artigo`, `salário`, `hora`, `sindicato`, `fgts`, `clt`, `rescisão`, `petição`, `contestação`, `réplica`, `intimação`, `despacho`, `audiência`, `testemunha`, `número`, `registro`, com e sem acento); **ou**
    - há pelo menos **40** palavras de 4 ou mais letras.
 
-Um residual longo que falha nesses testes é tratado como camada quebrada (sopa de encoding ou contorno vetorial), não como texto nativo.
+Um residual longo que falha nesses testes é tratado como camada quebrada (sopa de encoding ou contorno vetorial), não como texto nativo. Além disso, quando a página tem scan de página inteira, `embedded_ocr_is_corrupted` invalida camadas de OCR antigas corrompidas (explosão de espaços `>= 12 000` chars com `>= 78%` de espaços, sopa de tokens de 1–2 caracteres, ou densidade de ruído `>= 3%`), roteando a página para `image_page`.
 
 ### 1.3 Residual limpo sobre scan esparso
 
@@ -81,25 +81,25 @@ Constantes em pixels da imagem embutida (não em pontos PDF), salvo onde se usa 
 
 ### 2.1 Logo ou ícone
 
-Maior lado ≤ 120 **e** área ≤ 25 000, **ou** largura e altura ≤ 150.
+Maior lado ≤ 120 **e** área ≤ 25 000, **ou** largura e altura ≤ 150, **ou** tamanho de exibição estimado via `x-ppi`/`y-ppi` (`largura*72/x_ppi`, `altura*72/y_ppi`) com maior lado ≤ **105 pt** e área ≤ **8 500 pt²**. Além disso, `mark_repeated_images` marca imagens não-A4 repetidas em **≥ 3** páginas (`object_id` ou assinatura `(w, h, bytes, enc, bpc)`) como `is_repeated_chrome`, excluindo-as de `is_content_figure`.
 
 ### 2.2 Banner de cabeçalho ou rodapé
 
-Não é faixa gov.br.
+Não faz parte de pilha `gov.br` (`in_govbr_stack`, ativada apenas quando há ≥ 3 faixas horizontais em página `overlay_only`).
 
 - **Cabeçalho**, se há posição: o topo (`y / altura da página`) ≤ 0,18, a altura de exibição ≤ 22% da página, e a imagem é larga (largura de exibição ≥ 45% da página, ou largura &gt; 2× altura).
 - **Cabeçalho**, sem posição: o teste intrínseco de timbre (largura ≥ 1200, altura ≤ 400, largura &gt; 2,5× altura).
 - **Rodapé**: a base da imagem fica em ≥ 85% da altura da página e a altura de exibição ≤ 18% da página.
 
-Banner e rodapé **não** são figura de conteúdo. Faixa gov.br **é**.
+Banner, rodapé e imagens repetidas (`is_repeated_chrome`) **não** são figura de conteúdo. Faixa em pilha `gov.br` **é**.
 
 ### 2.3 Figura de conteúdo (`is_content_figure`)
 
-A imagem é figura de conteúdo se não for logo e valer, nesta ordem:
+A imagem é figura de conteúdo se não for repetida (`is_repeated_chrome`) nem logo e valer, nesta ordem:
 
-1. faixa gov.br (largura ≥ 600, altura ≤ 220, largura &gt; 2× altura); ou
+1. está em pilha `gov.br` (`in_govbr_stack`); ou
 2. não é banner/rodapé, e é scan de página inteira (largura ≥ 1500 **e** altura ≥ 2000); ou
-3. área ≥ 40 000 **e** altura ≥ 200; ou
+3. área ≥ 40 000 **e** altura ≥ 200; ou
 4. altura ≥ 900 **e** altura/largura ≥ 1,6 (print de tela).
 
 Na classificação, a figura ainda é descartada se for página em branco (2.4) ou faixa de uma linha de texto (largura ≥ 600, 0 &lt; altura ≤ 48, largura &gt; 8× altura). Várias faixas de linha sobre texto utilizável **não** tornam a página híbrida.
@@ -129,7 +129,9 @@ Os dois exigem 1 bit por canal e tamanho de scan de página inteira.
 4. **Residual só de carimbo** → `image_page`.  
    Cobre scan, foto ou formulário sem camada de texto (inclusive página sem imagem nenhuma: subtipo `vector_outline`). Um carimbo mais uma foto **não** vira híbrida: híbrida exige texto utilizável.
 
-5. **Residual utilizável** → `hybrid` se houver figura de conteúdo; senão `native`.
+5. **Residual utilizável** → `native` se todas as figuras forem scans de página inteira e o residual tiver ≥ 400 caracteres e ≥ 50 palavras; senão `hybrid` se houver figura de conteúdo; senão `native`.
+
+As posições de `pdftohtml -xml` são carregadas seletivamente (`load_pdf_layouts_for_pages`) apenas para as páginas candidatas a `hybrid` (ou sob demanda em `image_page` com ≥ 2 fotos).
 
 6. **Residual com ≥ 200 caracteres, não utilizável, e sem scan de página inteira** → `image_page` se houver figura de conteúdo; senão `native`.  
    Sopa de encoding sem raster de página inteira permanece nativa. Com figura, a página inteira vai para OCR (não o caminho híbrido).
@@ -225,6 +227,7 @@ Roda quando **todas** valem:
 `try_structured_extraction` / `extract_with_template` chama o Tesseract TSV (`ocr_words`) quando a página já é `image_page`, os templates estão ligados (padrão) e o tipo resolvido está em `TEMPLATE_KINDS` (o mesmo conjunto de `FORM_KINDS`).
 
 - A flag `force_image_ocr` também abre esse caminho, mas um tipo fora do conjunto (CCT, ACT, ou tipo desconhecido com texto que não casa com formulário) devolve `unknown_kind` **sem** chamar `ocr_words`.
+- A detecção de `identidade` (`looks_like_identidade_text` / `refine_kind`) exige documento curto (`≤ 1 500` chars no texto / `≤ 1 800` chars no refine) e ausência de marcadores de prosa jurídica (procuração, ata, estatuto, CEDO). Campos KV genéricos validam formato de CPF/RG/data e há trava de retenção (`retention_guard`, mínimo 30% do texto em páginas &gt; 1 200 chars), que também bloqueia fallback VLM de página inteira para `identidade`.
 - Primeiro passe: PSM **6**.
 - PSM **11** só se o primeiro não atinge o preenchimento mínimo: `fill_ratio ≥ TEMPLATE_MIN_FILL_RATIO` (**0,45**) e Markdown não vazio.
 - Se o template preenche, o corpo da página passa a ser o Markdown do template. O OCR da página inteira já ocorreu antes.
@@ -237,7 +240,11 @@ Se a descrição de imagem está ligada, o corpo (já formatado) **não** é uti
 - texto utilizável entra no bloco da figura;
 - texto não utilizável segue para legenda VLM, sem novo OCR.
 
-Com zero ou uma figura de conteúdo, não há esse OCR por figura. A página pode receber uma única legenda VLM do raster, de novo sem novo OCR.
+Com zero ou uma figura de conteúdo, não há esse OCR por figura. A página pode receber uma única legenda VLM do raster, de novo sem novo OCR — exceto páginas `vector_outline` com apenas carimbo/folio do PJe (`_is_blank_pje_stamp_page`), que pulam o VLM.
+
+### 7.4 Re-OCR em grade para pranchas/jornais densos
+
+No modo `paddle_gpu`, se uma `image_page` (fora de `FORM_KINDS`) tiver raster muito amplo (`max(w, h) ≥ 4200` ou `w × h ≥ 13 MP`) ou texto OCR muito denso (`≥ 15 000` chars), o motor refaz o OCR em grade sobreposta (2×2 em ordem por coluna) para preservar leitura de colunas e texto miúdo.
 
 ---
 
@@ -270,7 +277,7 @@ Sobre o texto do OCR:
 
 Utilizável se essa contagem ≥ `IMAGE_OCR_MIN_CHARS` (**40**). `Fls.`, `PJe` e a linha de assinatura sozinhos não bastam.
 
-A legenda VLM (`ENABLE_IMAGE_DESCRIPTION`, fallback VLM ligado, modelo que descreve imagem) só entra quando esse teste falha. Não substitui a decisão de chamar OCR.
+A legenda VLM (`ENABLE_IMAGE_DESCRIPTION`, fallback VLM ligado, modelo que descreve imagem) só entra quando esse teste falha. Gráficos 1-bit pequenos/logos/faixas passam por filtro visual pré-VLM, e o prompt instrui o VLM a responder `[IGNORAR]` para logotipos, brasões, QR codes, assinaturas isoladas ou carimbos sem valor probatório (cacheados em `_vlm_describe_cache`). Não substitui a decisão de chamar OCR.
 
 ---
 

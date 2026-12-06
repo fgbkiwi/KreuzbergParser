@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import socket
+import threading
 import urllib.error
 import urllib.request
 from typing import Dict, Optional, Tuple
@@ -50,8 +51,13 @@ Você descreve fotografias e imagens embutidas em processos judiciais \
 brasileiros. Seja factual e objetivo.
 
 Regras:
-- Descreva o que a imagem mostra: ambiente, objetos, estado de conservação, \
-condições de higiene, pessoas (sem inventar nomes ou identidades), ações.
+- Se a imagem contiver APENAS logotipo, brasão, selo institucional, \
+assinatura isolada, código QR, código de barras, borda decorativa ou \
+carimbo/folha em branco do PJe sem evidência fotográfica, responda \
+exclusivamente: [IGNORAR]
+- Caso contrário, descreva o que a imagem mostra: ambiente, objetos, \
+estado de conservação, condições de higiene, pessoas (sem inventar nomes ou \
+identidades), ações.
 - Se houver texto legível na imagem (legendas, placas, rótulos), transcreva-o.
 - Não invente detalhes que não estejam visíveis.
 - Responda em português brasileiro, em markdown curto (1–3 parágrafos), \
@@ -59,6 +65,8 @@ sem prefácio nem conclusões jurídicas.
 """
 
 IMAGE_DESCRIPTION_HEADING = "### Descrição da imagem"
+VLM_IGNORE_SENTINEL = "[IGNORAR]"
+_LAST_DESCRIBE_STATE = threading.local()
 
 # Official Nemotron Parse 2.0 task prompt (HF model card).
 NEMOTRON_PARSE_PROMPT = (
@@ -74,10 +82,10 @@ OLLAMA_NUM_CTX = 16384
 OLLAMA_PARSE_NUM_CTX = 8192
 OLLAMA_DESCRIBE_NUM_CTX = 4096
 VLM_PARSE_MAX_SIDE = 1600
-VLM_DESCRIBE_MAX_SIDE = 1024
-OLLAMA_KEEP_ALIVE = "2m"
+VLM_DESCRIBE_MAX_SIDE = 768
+OLLAMA_KEEP_ALIVE = "10m"
 # Caption replies are short; keep generation budget modest.
-OLLAMA_DESCRIBE_NUM_PREDICT = 1024
+OLLAMA_DESCRIBE_NUM_PREDICT = 320
 
 
 def _vlm_cfg(name: str, default):
@@ -141,6 +149,7 @@ def _build_ollama_chat_payload(
         "keep_alive": keep_alive,
         "options": {
             "temperature": 0,
+            "repeat_penalty": 1.15,
             "num_ctx": int(num_ctx),
             "num_predict": int(num_predict),
         },
@@ -453,6 +462,20 @@ def format_image_description_block(
     return f"{heading}\n{body}"
 
 
+def _is_ignored_caption(text: str) -> bool:
+    cleaned = (text or "").strip().upper()
+    return (
+        cleaned == VLM_IGNORE_SENTINEL
+        or cleaned == "IGNORAR"
+        or cleaned.startswith(VLM_IGNORE_SENTINEL)
+    )
+
+
+def was_last_describe_ignored() -> bool:
+    """True when the most recent describe_image call on this thread returned [IGNORAR]."""
+    return bool(getattr(_LAST_DESCRIBE_STATE, "ignored", False))
+
+
 def describe_image(
     png_bytes: bytes,
     *,
@@ -462,6 +485,7 @@ def describe_image(
     timeout_s: Optional[float] = None,
 ) -> Optional[str]:
     """Caption a photograph / figure with no usable OCR text."""
+    _LAST_DESCRIBE_STATE.ignored = False
     base_url, model, api_key, timeout_s = _resolve_vlm_settings(
         base_url=base_url,
         model=model,
@@ -566,7 +590,44 @@ def describe_image(
         return None
 
     text = _message_text(data)
-    return (text or "").strip() or None
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if _is_ignored_caption(cleaned):
+        _LAST_DESCRIBE_STATE.ignored = True
+        logger.debug("VLM ignorou figura não-probatória (%s)", model)
+        return None
+    return cleaned
+
+
+def unload_ollama_model(
+    *,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+    timeout_s: float = 5.0,
+) -> None:
+    """Best-effort unload of the Ollama model from VRAM after a batch finishes."""
+    resolved_url, resolved_model, resolved_key, _ = _resolve_vlm_settings(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
+    if not resolved_model or not _is_ollama(resolved_url) or resolved_url in _unreachable:
+        return
+    url = f"{resolved_url[: -len('/v1')]}/api/chat"
+    payload = {"model": resolved_model, "keep_alive": 0, "messages": []}
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if resolved_key and resolved_key != "ollama":
+        headers["Authorization"] = f"Bearer {resolved_key}"
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s):
+            pass
+    except Exception:
+        pass
 
 
 def vlm_available(

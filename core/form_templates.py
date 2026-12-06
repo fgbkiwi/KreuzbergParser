@@ -107,7 +107,11 @@ def try_structured_extraction(
         return result
 
     resolved = (result.kind if result else None) or kind
-    if enable_vlm and resolved in TEMPLATE_KINDS:
+    long_identidade = resolved == "identidade" and (
+        len((ocr_text or "").strip()) > 1500
+        or (result is not None and result.reason == "retention_guard")
+    )
+    if enable_vlm and resolved in TEMPLATE_KINDS and not long_identidade:
         try:
             from core.vlm_ocr import parse_page_image
 
@@ -186,10 +190,23 @@ def extract_with_template(
             reason="unknown_kind",
         )
 
+    generic_kv_kinds = {"identidade", "cnh", "cd_sd", "ctps"}
+
+    def _apply_retention_guard(res: ExtractionResult, source_plain: str) -> None:
+        if (
+            res.ok
+            and resolved in generic_kv_kinds
+            and len(source_plain) > 1200
+            and len(res.markdown) < 0.30 * len(source_plain)
+        ):
+            res.ok = False
+            res.reason = "retention_guard"
+
     if words or plain:
         lines = group_lines(words) if words else _lines_from_plain(plain)
         result = _run_template_extractor(resolved, lines, words, png_bytes, plain)
         result.ok = result.fill_ratio >= min_fill_ratio and bool(result.markdown.strip())
+        _apply_retention_guard(result, plain)
     else:
         result = ExtractionResult(
             kind=resolved,
@@ -200,7 +217,7 @@ def extract_with_template(
             reason="empty_ocr",
         )
 
-    if not result.ok:
+    if not result.ok and result.reason != "retention_guard":
         extra_words = ocr_words(png_bytes, psms=(11,))
         if extra_words:
             merged = merge_word_lists(words, extra_words)
@@ -212,9 +229,13 @@ def extract_with_template(
             retry.ok = retry.fill_ratio >= min_fill_ratio and bool(
                 retry.markdown.strip()
             )
+            _apply_retention_guard(retry, merged_plain)
             if retry.ok or (
-                retry.fill_ratio > result.fill_ratio
-                or (not result.markdown.strip() and retry.markdown.strip())
+                retry.reason != "retention_guard"
+                and (
+                    retry.fill_ratio > result.fill_ratio
+                    or (not result.markdown.strip() and retry.markdown.strip())
+                )
             ):
                 result = retry
                 plain = merged_plain
@@ -1493,11 +1514,43 @@ _GENERIC_LABELS = {
 }
 
 
+_GENERIC_KV_PROSE_SNIPPETS = (
+    "competira",
+    "competirá",
+    "outorgante",
+    "estado civil",
+    "residente e domiciliado",
+    "em quaisquer processos",
+)
+
+
+def _valid_generic_kv_value(label: str, value: str) -> bool:
+    v = (value or "").strip()
+    if not v or len(v) > 90:
+        return False
+    if v[0] in ",;):/":
+        return False
+    low = v.lower()
+    if any(snip in low for snip in _GENERIC_KV_PROSE_SNIPPETS):
+        return False
+    lab_low = (label or "").strip().lower()
+    if lab_low == "cpf":
+        if len(v) > 45:
+            return False
+        return bool(re.search(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}", v))
+    if lab_low in {"nascimento", "data admiss", "data dispensa"}:
+        return bool(_DATE_RE.search(v))
+    if lab_low == "rg":
+        return bool(re.search(r"\d{4,}", v))
+    return True
+
+
 def _extract_generic_kv(
     lines: List[Line], kind: str, plain: str
 ) -> ExtractionResult:
     labels = _GENERIC_LABELS.get(kind, ["Nome", "CPF", "CNPJ"])
-    pairs = _label_value_pairs(lines, labels)
+    raw_pairs = _label_value_pairs(lines, labels)
+    pairs = {k: v for k, v in raw_pairs.items() if _valid_generic_kv_value(k, v)}
     title = {
         "cnh": "# CARTEIRA NACIONAL DE HABILITAÇÃO / DRIVER LICENSE",
         "cd_sd": "# Comunicação de Dispensa e Seguro-Desemprego",

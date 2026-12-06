@@ -34,11 +34,16 @@ _TAG_RE = re.compile(r"<[^>]+>")
 
 _MAX_LAYOUT_CACHE_ENTRIES = 8
 _layout_cache: OrderedDict[Tuple[str, int, int], Dict[int, "PageLayout"]] = OrderedDict()
+# Partial per-page layout cache: cache_key -> (queried_pages_set, {page_num: PageLayout})
+_partial_layout_cache: OrderedDict[
+    Tuple[str, int, int], Tuple[set[int], Dict[int, "PageLayout"]]
+] = OrderedDict()
 
 
 def clear_layout_cache() -> None:
     """Clear the cached pdftohtml layouts."""
     _layout_cache.clear()
+    _partial_layout_cache.clear()
 
 
 @dataclass
@@ -149,6 +154,117 @@ def _store_layout_cache(
     _layout_cache.move_to_end(cache_key)
     while len(_layout_cache) > _MAX_LAYOUT_CACHE_ENTRIES:
         _layout_cache.popitem(last=False)
+
+
+def _coalesce_page_ranges(
+    pages: Sequence[int],
+    *,
+    max_gap: int = 2,
+    max_span: int = 50,
+) -> List[Tuple[int, int]]:
+    """Group sorted positive page numbers into compact (start, end) inclusive ranges."""
+    unique = sorted({int(p) for p in pages if int(p) > 0})
+    if not unique:
+        return []
+    ranges: List[Tuple[int, int]] = []
+    start = unique[0]
+    end = unique[0]
+    for p in unique[1:]:
+        if (p - end) <= (max_gap + 1) and (p - start + 1) <= max_span:
+            end = p
+        else:
+            ranges.append((start, end))
+            start = p
+            end = p
+    ranges.append((start, end))
+    return ranges
+
+
+def _run_pdftohtml_xml(
+    pdftohtml: str,
+    pdf_path: Path,
+    *,
+    first_page: Optional[int] = None,
+    last_page: Optional[int] = None,
+) -> Dict[int, PageLayout]:
+    with tempfile.TemporaryDirectory(prefix="kb_layout_") as tmp:
+        stem = Path(tmp) / "layout"
+        cmd = [pdftohtml, "-xml", "-q", "-nodrm", "-hidden"]
+        if first_page is not None:
+            cmd.extend(["-f", str(int(first_page))])
+        if last_page is not None:
+            cmd.extend(["-l", str(int(last_page))])
+        cmd.extend([str(pdf_path), str(stem)])
+        subprocess.check_call(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **subprocess_kwargs(),
+        )
+        xml_file = Path(str(stem) + ".xml")
+        if not xml_file.is_file():
+            xml_file = Path(tmp) / "layout.xml"
+        xml_text = (
+            xml_file.read_text(encoding="utf-8", errors="replace")
+            if xml_file.is_file()
+            else ""
+        )
+    return _parse_pdftohtml_xml(xml_text)
+
+
+def load_pdf_layouts_for_pages(
+    pdf_path: str | Path,
+    pages: Sequence[int],
+) -> Dict[int, PageLayout]:
+    """Parse pdftohtml -xml only for the requested physical pages (bounded LRU cache)."""
+    wanted = sorted({int(p) for p in pages if int(p) > 0})
+    if not wanted:
+        return {}
+
+    pdf_path = Path(pdf_path)
+    cache_key = _layout_cache_key(pdf_path)
+
+    full_cached = _layout_cache.get(cache_key)
+    if full_cached is not None:
+        _layout_cache.move_to_end(cache_key)
+        return {p: full_cached[p] for p in wanted if p in full_cached}
+
+    entry = _partial_layout_cache.get(cache_key)
+    if entry is not None:
+        _partial_layout_cache.move_to_end(cache_key)
+        queried, stored = entry
+    else:
+        queried, stored = set(), {}
+
+    missing = [p for p in wanted if p not in queried]
+    if missing:
+        pdftohtml = poppler_tool("pdftohtml")
+        if pdftohtml is None:
+            logger.debug("pdftohtml not available; hybrid layout merge disabled")
+            queried.update(missing)
+        else:
+            for start_p, end_p in _coalesce_page_ranges(missing):
+                try:
+                    parsed = _run_pdftohtml_xml(
+                        pdftohtml, pdf_path, first_page=start_p, last_page=end_p
+                    )
+                    stored.update(parsed)
+                    queried.update(range(start_p, end_p + 1))
+                except (subprocess.CalledProcessError, OSError, UnicodeError) as exc:
+                    logger.warning(
+                        "pdftohtml -xml (%s-%s) failed for %s: %s",
+                        start_p,
+                        end_p,
+                        pdf_path.name,
+                        exc,
+                    )
+                    queried.update(range(start_p, end_p + 1))
+        _partial_layout_cache[cache_key] = (queried, stored)
+        _partial_layout_cache.move_to_end(cache_key)
+        while len(_partial_layout_cache) > _MAX_LAYOUT_CACHE_ENTRIES:
+            _partial_layout_cache.popitem(last=False)
+
+    return {p: stored[p] for p in wanted if p in stored}
 
 
 def load_pdf_layouts(pdf_path: str | Path) -> Dict[int, PageLayout]:

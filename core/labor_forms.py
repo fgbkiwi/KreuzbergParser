@@ -25,11 +25,16 @@ KIND_LABELS = {
 
 
 def refine_kind(kind: Optional[str], text: str) -> Optional[str]:
-    """Narrow 'identidade' to CNH when OCR shows SENATRAN/CNH markers."""
+    """Narrow 'identidade' to CNH when OCR shows SENATRAN/CNH markers, or clear false prose hits."""
     if not kind:
         return detect_from_ocr(text)
     if kind == "identidade":
-        low = (text or "").lower()
+        from core.pje_sumario import _NON_ID_PROSE_RE
+
+        body = (text or "").strip()
+        if len(body) > 1800 or _NON_ID_PROSE_RE.search(body):
+            return None
+        low = body.lower()
         if "habilita" in low or "senatran" in low or "cnh" in low or "driver license" in low:
             return "cnh"
     return kind

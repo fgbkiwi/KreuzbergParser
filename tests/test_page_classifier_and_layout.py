@@ -10,9 +10,11 @@ from core import page_layout
 from core.page_classifier import (
     PageImageInfo,
     classify_page,
+    embedded_ocr_is_corrupted,
     extract_cnj_process_number,
     extract_page_images_to_dir,
     list_pdf_images,
+    mark_repeated_images,
 )
 from core.pje_sumario import detect_doc_kind_from_text, parse_sumario_text
 
@@ -64,6 +66,45 @@ class PageLayoutTests(unittest.TestCase):
                 pdfs[-1].write_bytes(b"%PDF-1.4\nchanged-content-size")
                 page_layout.load_pdf_layouts(pdfs[-1])
                 self.assertEqual(calls, before + 1)
+
+    def test_load_pdf_layouts_for_pages_fetches_only_requested_ranges(self):
+        page_layout.clear_layout_cache()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf = Path(tmpdir) / "multi.pdf"
+            pdf.write_bytes(b"%PDF-1.4\nmulti")
+            seen_cmds = []
+
+            def fake_check_call(cmd, **_kwargs):
+                seen_cmds.append(list(cmd))
+                f_idx = int(cmd[cmd.index("-f") + 1])
+                l_idx = int(cmd[cmd.index("-l") + 1])
+                stem = Path(cmd[-1])
+                xml_pages = "".join(
+                    f'<page number="{p}" width="595" height="842"></page>'
+                    for p in range(f_idx, l_idx + 1)
+                )
+                stem.with_suffix(".xml").write_text(xml_pages, encoding="utf-8")
+
+            with (
+                patch("core.page_layout.poppler_tool", return_value="pdftohtml"),
+                patch("core.page_layout.subprocess.check_call", side_effect=fake_check_call),
+            ):
+                self.assertEqual(page_layout.load_pdf_layouts_for_pages(pdf, []), {})
+                self.assertEqual(seen_cmds, [])
+
+                res = page_layout.load_pdf_layouts_for_pages(pdf, [10, 12, 80])
+                self.assertEqual(sorted(res.keys()), [10, 12, 80])
+                self.assertEqual(len(seen_cmds), 2)
+                self.assertIn("-f", seen_cmds[0])
+                self.assertEqual(seen_cmds[0][seen_cmds[0].index("-f") + 1], "10")
+                self.assertEqual(seen_cmds[0][seen_cmds[0].index("-l") + 1], "12")
+                self.assertEqual(seen_cmds[1][seen_cmds[1].index("-f") + 1], "80")
+                self.assertEqual(seen_cmds[1][seen_cmds[1].index("-l") + 1], "80")
+
+                # Second request for cached subset does not invoke pdftohtml again
+                res2 = page_layout.load_pdf_layouts_for_pages(pdf, [11, 80])
+                self.assertEqual(sorted(res2.keys()), [11, 80])
+                self.assertEqual(len(seen_cmds), 2)
 
 
 class PageClassifierTests(unittest.TestCase):
@@ -302,6 +343,107 @@ class PageClassifierTests(unittest.TestCase):
         self.assertEqual(images[2].compressed_bytes, 296)
         self.assertTrue(images[2].is_blank_page_image())
         self.assertEqual(images[2].page, 3)
+        self.assertEqual(images[0].x_ppi, 205.0)
+        self.assertEqual(images[0].y_ppi, 205.0)
+
+        badge = PageImageInfo(
+            page=4,
+            num=6,
+            img_type="image",
+            width=317,
+            height=234,
+            encoding="image",
+            x_ppi=300.0,
+            y_ppi=300.0,
+        )
+        self.assertTrue(badge.is_logo_or_icon())
+        self.assertFalse(badge.is_content_figure())
+
+    def test_mark_repeated_images_filters_chrome_but_keeps_unique_and_scans(self):
+        imgs = [
+            PageImageInfo(
+                page=p, num=1, img_type="image", width=317, height=234,
+                encoding="image", object_id="99", compressed_bytes=4330,
+            )
+            for p in (1, 2, 3, 4)
+        ] + [
+            PageImageInfo(
+                page=p, num=2, img_type="image", width=2480, height=3508,
+                encoding="ccitt", bpc=1, object_id="200", compressed_bytes=45000,
+            )
+            for p in (1, 2, 3, 4)
+        ] + [
+            PageImageInfo(
+                page=5, num=3, img_type="image", width=900, height=700,
+                encoding="jpeg", object_id="500", compressed_bytes=85000,
+            )
+        ]
+        marked = mark_repeated_images(imgs, min_pages=3)
+        self.assertEqual(marked, 4)
+        for img in imgs[:4]:
+            self.assertTrue(img.is_repeated_chrome)
+            self.assertFalse(img.is_content_figure())
+        for img in imgs[4:8]:
+            self.assertFalse(img.is_repeated_chrome)
+            self.assertTrue(img.is_content_figure())
+        self.assertFalse(imgs[8].is_repeated_chrome)
+        self.assertTrue(imgs[8].is_content_figure())
+
+    def test_single_office_banner_not_hijacked_by_govbr_while_stack_still_works(self):
+        native_text = (
+            "Fls.: 10\n"
+            + "O reclamante requer o pagamento das horas extras e adicional noturno "
+            * 6
+        )
+        banner = PageImageInfo(
+            page=1,
+            num=0,
+            img_type="image",
+            width=679,
+            height=87,
+            encoding="image",
+            x=20.0,
+            y=15.0,
+            display_width=320.0,
+            display_height=40.0,
+            page_width=595.0,
+            page_height=842.0,
+        )
+        res = classify_page(1, native_text, [banner])
+        self.assertEqual(res.page_class, "native")
+        self.assertFalse(banner.in_govbr_stack)
+        self.assertTrue(banner.is_header_banner())
+
+        strips = [
+            PageImageInfo(
+                page=2, num=i, img_type="image", width=700, height=120, encoding="image"
+            )
+            for i in range(3)
+        ]
+        res_gov = classify_page(2, "Fls.: 12\nPJe", strips)
+        self.assertEqual(res_gov.page_class, "image_page")
+        self.assertEqual(res_gov.subtype, "govbr_strip_id")
+
+    def test_corrupted_embedded_ocr_routes_full_scan_to_image_page_and_clean_to_native(self):
+        scan = PageImageInfo(
+            page=81, num=0, img_type="image", width=2480, height=3508,
+            encoding="ccitt", bpc=1, compressed_bytes=92467,
+        )
+        space_exploded = ("TRT   " + " " * 500 + "a b c 1 ") * 25
+        self.assertTrue(embedded_ocr_is_corrupted(space_exploded, space_exploded))
+        self.assertEqual(classify_page(81, space_exploded, [scan]).page_class, "image_page")
+
+        soup = " ".join(["a", "b", "c", "1", "x", "ro", "c-", "G", "j", "3"] * 6) + " contrato"
+        self.assertTrue(embedded_ocr_is_corrupted(soup, soup))
+        self.assertEqual(classify_page(82, soup, [scan]).page_class, "image_page")
+
+        clean_full = (
+            "O reclamante trabalhou durante todo o contrato de trabalho na empresa reclamada "
+            "exercendo atividades administrativas e financeiras conforme comprovam os recibos salariais "
+            * 5
+        )
+        self.assertFalse(embedded_ocr_is_corrupted(clean_full, clean_full))
+        self.assertEqual(classify_page(83, clean_full, [scan]).page_class, "native")
 
     def test_extract_page_images_skips_mask_ordinals(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -365,6 +507,33 @@ class PjeSumarioTests(unittest.TestCase):
         self.assertTrue(entries["abc1234"].is_force_image_form())
         self.assertEqual(detect_doc_kind_from_text("EXTRATO ANALÍTICO DE FGTS"), "fgts")
         self.assertEqual(detect_doc_kind_from_text("CONVENÇÃO COLETIVA DE TRABALHO"), "cct")
+
+    def test_detect_doc_kind_rejects_legal_prose_mentioning_identidade(self):
+        procuracao = (
+            "PROCURAÇÃO bastante que faz BANCO DO BRASIL S.A. "
+            "outorgando poderes ao Dr. Fulano, portador da Carteira de Identidade RG 123456."
+        )
+        ata = (
+            "ATA DA ASSEMBLEIA GERAL EXTRAORDINÁRIA DO CONSELHO DE ADMINISTRAÇÃO. "
+            "Eleito o Sr. Diretor, portador da Carteira de Identidade RG 5519215 SSP/SP."
+        )
+        estatuto = (
+            "Artigo 59 - São documentos válidos para identificação do eleitor: "
+            "a) Carteira Social; b) Carteira de Identidade ou CNH."
+        )
+        self.assertIsNone(detect_doc_kind_from_text(procuracao))
+        self.assertIsNone(detect_doc_kind_from_text(ata))
+        self.assertIsNone(detect_doc_kind_from_text(estatuto))
+
+        real_rg = (
+            "REPÚBLICA FEDERATIVA DO BRASIL\n"
+            "SECRETARIA DE SEGURANÇA PÚBLICA\n"
+            "CARTEIRA DE IDENTIDADE\n"
+            "VÁLIDA EM TODO O TERRITÓRIO NACIONAL\n"
+            "NOME: MARIA SILVA\nFILIAÇÃO: JOÃO SILVA\nNATURALIDADE: BRASÍLIA-DF\n"
+            "CPF: 123.456.789-00"
+        )
+        self.assertEqual(detect_doc_kind_from_text(real_rg), "identidade")
 
 
 if __name__ == "__main__":

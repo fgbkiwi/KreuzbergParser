@@ -145,9 +145,46 @@ class VlmClientTests(unittest.TestCase):
 
         self.assertEqual(len(seen_payloads), 2)
         self.assertEqual(seen_payloads[0]["options"]["num_ctx"], 4096)
-        self.assertEqual(seen_payloads[0]["keep_alive"], "2m")
+        self.assertEqual(seen_payloads[0]["options"]["num_predict"], 320)
+        self.assertEqual(seen_payloads[0]["options"]["repeat_penalty"], 1.15)
+        self.assertEqual(seen_payloads[0]["keep_alive"], "10m")
         self.assertEqual(seen_payloads[1]["options"]["num_ctx"], 8192)
-        self.assertEqual(seen_payloads[1]["keep_alive"], "2m")
+        self.assertEqual(seen_payloads[1]["options"]["repeat_penalty"], 1.15)
+        self.assertEqual(seen_payloads[1]["keep_alive"], "10m")
+
+    def test_describe_image_returns_none_on_ignorar_sentinel(self):
+        with patch(
+            "core.vlm_ocr.urllib.request.urlopen",
+            return_value=_FakeResponse({"message": {"content": "[IGNORAR]"}}),
+        ):
+            caption = vlm_ocr.describe_image(
+                PNG, base_url="http://127.0.0.1:11434/v1", model="qwen3-vl:8b-instruct"
+            )
+        self.assertIsNone(caption)
+        self.assertTrue(vlm_ocr.was_last_describe_ignored())
+
+    def test_unload_ollama_model_sends_keep_alive_zero_and_swallows_errors(self):
+        seen = []
+
+        def fake_urlopen(req, timeout=0):
+            seen.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeResponse({}, status=200)
+
+        with patch("core.vlm_ocr.urllib.request.urlopen", side_effect=fake_urlopen):
+            vlm_ocr.unload_ollama_model(
+                base_url="http://127.0.0.1:11434/v1", model="qwen3-vl:8b-instruct"
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0][0].endswith("/api/chat"))
+        self.assertEqual(seen[0][1]["keep_alive"], 0)
+
+        with patch(
+            "core.vlm_ocr.urllib.request.urlopen",
+            side_effect=urllib.error.URLError(ConnectionRefusedError("down")),
+        ):
+            vlm_ocr.unload_ollama_model(
+                base_url="http://127.0.0.1:11434/v1", model="qwen3-vl:8b-instruct"
+            )
 
     def test_ollama_cuda_oom_retries_once_with_smaller_ctx(self):
         calls = []

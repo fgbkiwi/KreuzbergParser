@@ -16,7 +16,7 @@ from core.form_templates import (
     try_structured_extraction,
 )
 from core.kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
-from core.labor_forms import format_labor_document
+from core.labor_forms import format_labor_document, refine_kind
 from core.markdown_converter import MarkdownConverter
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
@@ -188,6 +188,64 @@ class FormExtractionTests(unittest.TestCase):
         extract_mock.assert_not_called()
         self.assertIs(res, pre)
 
+    def test_identidade_kv_validation_retention_guard_and_vlm_skip(self):
+        from core.form_layout import group_lines
+
+        prose = (
+            "PROCURAÇÃO bastante que faz OUTORGANTE S.A., nomeando seu procurador "
+            "FULANO NEVES, casado, portador da carteira de identidade nº 130425.\n"
+            "CPF /MF sob o nº 624.201.519-68, residente e domiciliado nesta cidade.\n"
+            "Nascimento NEVES, casado\n"
+            "Nome da OUTORGANTE, em quaisquer processos contenciosos\n"
+        ) + ("Cláusula de mandato judicial com amplos poderes ad judicia. " * 60)
+
+        self.assertIsNone(refine_kind("identidade", prose))
+        self.assertIsNone(
+            refine_kind("identidade", "DEVOLUÇÃO ELETRÔNICA - CEDO PARA USO DOS CORREIOS")
+        )
+
+        words = [
+            Word(text=ln, x=10, y=10 + i * 20, w=300, h=12, conf=90.0)
+            for i, ln in enumerate(prose.splitlines())
+            if ln.strip()
+        ]
+        with patch("core.form_templates.ocr_words", return_value=words):
+            res = extract_with_template(
+                PNG,
+                kind="identidade",
+                ocr_text=prose,
+                min_fill_ratio=0.45,
+            )
+        self.assertIsNotNone(res)
+        self.assertFalse(res.ok)
+
+        # Explicitly verify retention_guard blocks long-page VLM fallback for identidade
+        long_kv_text = (
+            "Nome: MARIA DA SILVA\n"
+            "CPF: 123.456.789-00\n"
+            "RG: 1234567\n"
+            "Nascimento: 01/02/1980\n"
+        ) + ("Texto jurídico adicional da procuração ou ata societária. " * 40)
+        long_words = [
+            Word(text=ln, x=10, y=10 + i * 20, w=300, h=12, conf=90.0)
+            for i, ln in enumerate(long_kv_text.splitlines())
+        ]
+        with (
+            patch("core.form_templates.ocr_words", return_value=long_words),
+            patch("core.vlm_ocr.parse_page_image") as vlm_mock,
+        ):
+            res2 = try_structured_extraction(
+                PNG,
+                kind="identidade",
+                ocr_text=long_kv_text,
+                min_fill_ratio=0.45,
+                enable_vlm=True,
+            )
+        self.assertIsNotNone(res2)
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.reason, "retention_guard")
+        vlm_mock.assert_not_called()
+
 
 class VramAdaptiveBatchTests(unittest.TestCase):
     def _gpu_engine(self, *, enable_vlm: bool, url: str = "http://127.0.0.1:11434/v1"):
@@ -248,6 +306,31 @@ class MarkdownAndCancellationTests(unittest.TestCase):
             )
             text = out.read_text(encoding="utf-8")
             self.assertIn("- **Modo de processamento**: gpu", text)
+
+    def test_markdown_converter_normalizes_layout_spaces_preserving_tables_and_code(self):
+        converter = MarkdownConverter(Config())
+        raw_body = "\n".join(
+            [
+                "        EXMO. SR. DR. JUIZ    DA   9ª VARA",
+                "    Texto   com     muitos    espaços   de   layout.",
+                "010 SALARIO BASE          1.500,00            200,00",
+                "| Col A | Col B |",
+                "| --- | --- |",
+                "| valor   1 | valor   2 |",
+                "```text",
+                "    preservar   espacos   em   bloco",
+                "```",
+            ]
+        )
+        cleaned = converter._clean_page_body(
+            raw_body, keep_signature=False, signature_lines=[]
+        )
+        lines = cleaned.splitlines()
+        self.assertEqual(lines[0], "EXMO. SR. DR. JUIZ DA 9ª VARA")
+        self.assertEqual(lines[1], "Texto com muitos espaços de layout.")
+        self.assertEqual(lines[2], "010 SALARIO BASE  1.500,00  200,00")
+        self.assertEqual(lines[5], "| valor   1 | valor   2 |")
+        self.assertEqual(lines[7], "    preservar   espacos   em   bloco")
 
     def test_process_pdf_raises_when_cancel_event_is_set(self):
         engine = KreuzbergOCREngine.__new__(KreuzbergOCREngine)

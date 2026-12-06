@@ -12,7 +12,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from utils.poppler import poppler_tool, subprocess_kwargs
 
@@ -71,12 +71,32 @@ class PageImageInfo:
     compressed_bytes: Optional[int] = None
     # Posição do arquivo extraído pelo pdfimages (inclui máscaras). -1 = desconhecida.
     stream_index: int = -1
+    x_ppi: Optional[float] = None
+    y_ppi: Optional[float] = None
+    is_repeated_chrome: bool = False
+    in_govbr_stack: bool = False
     x: Optional[float] = None
     y: Optional[float] = None
     display_width: Optional[float] = None
     display_height: Optional[float] = None
     page_width: Optional[float] = None
     page_height: Optional[float] = None
+
+    @property
+    def est_display_width_pt(self) -> Optional[float]:
+        if self.display_width and self.display_width > 0:
+            return float(self.display_width)
+        if self.x_ppi and self.x_ppi > 0 and self.width > 0:
+            return (float(self.width) * 72.0) / float(self.x_ppi)
+        return None
+
+    @property
+    def est_display_height_pt(self) -> Optional[float]:
+        if self.display_height and self.display_height > 0:
+            return float(self.display_height)
+        if self.y_ppi and self.y_ppi > 0 and self.height > 0:
+            return (float(self.height) * 72.0) / float(self.y_ppi)
+        return None
 
     @property
     def area(self) -> int:
@@ -100,6 +120,11 @@ class PageImageInfo:
         # Soft square stamps ~87x87
         if self.width <= 150 and self.height <= 150:
             return True
+        dw = self.est_display_width_pt
+        dh = self.est_display_height_pt
+        if dw is not None and dh is not None:
+            if max(dw, dh) <= 105.0 and (dw * dh) <= 8500.0:
+                return True
         return False
 
     def is_letterhead_strip(self) -> bool:
@@ -132,7 +157,7 @@ class PageImageInfo:
         )
 
     def is_header_banner(self) -> bool:
-        if self.is_govbr_strip():
+        if self.in_govbr_stack:
             return False
         if self.y is not None and self.page_height:
             top = self.y / self.page_height
@@ -148,7 +173,7 @@ class PageImageInfo:
         return self.is_letterhead_strip()
 
     def is_footer_banner(self) -> bool:
-        if self.is_govbr_strip():
+        if self.in_govbr_stack:
             return False
         if self.y is None or not self.page_height:
             return False
@@ -191,9 +216,11 @@ class PageImageInfo:
         )
 
     def is_content_figure(self) -> bool:
+        if self.is_repeated_chrome:
+            return False
         if self.is_logo_or_icon():
             return False
-        if self.is_govbr_strip():
+        if self.in_govbr_stack:
             return True
         if self.is_banner_or_footer_image():
             return False
@@ -585,6 +612,75 @@ def residual_covers_sparse_scan(
     return alnum >= min_alnum
 
 
+_CORRUPTED_OCR_NOISE_CHARS = set("^~«»¬¦¤¢£¥•■□◆")
+
+
+def embedded_ocr_is_corrupted(raw_text: str, residual_text: str) -> bool:
+    """Detect broken legacy OCR layers over full-page scans (space explosion / char soup)."""
+    raw = raw_text or ""
+    if len(raw) >= 12_000 and (raw.count(" ") / len(raw)) >= 0.78:
+        return True
+
+    res = residual_text or ""
+    tokens = res.split()
+    if len(tokens) >= 40:
+        short_ratio = sum(1 for tok in tokens if len(tok) <= 2) / len(tokens)
+        word4_ratio = (
+            sum(1 for tok in tokens if len(tok) >= 4 and tok.isalpha()) / len(tokens)
+        )
+        if short_ratio >= 0.55 and word4_ratio < 0.25:
+            return True
+
+    nonspace = sum(1 for c in res if not c.isspace())
+    if nonspace >= 80:
+        noise = sum(1 for c in res if c in _CORRUPTED_OCR_NOISE_CHARS)
+        if (noise / nonspace) >= 0.03:
+            return True
+    return False
+
+
+def mark_repeated_images(
+    images: Sequence[PageImageInfo],
+    *,
+    min_pages: int = 3,
+    max_compressed_bytes: int = 150_000,
+) -> int:
+    """Flag non-full-page images repeating across >= min_pages as chrome/watermarks."""
+    obj_pages: Dict[Tuple[str, int, int], set[int]] = {}
+    sig_pages: Dict[Tuple[int, int, Optional[int], str, int], set[int]] = {}
+
+    candidates: List[PageImageInfo] = []
+    for img in images:
+        if img.is_full_page_scan():
+            continue
+        if img.compressed_bytes is not None and img.compressed_bytes > max_compressed_bytes:
+            continue
+        candidates.append(img)
+        if img.object_id and img.object_id != "-":
+            obj_pages.setdefault((img.object_id, img.width, img.height), set()).add(
+                img.page
+            )
+        if img.compressed_bytes is not None:
+            sig_pages.setdefault(
+                (img.width, img.height, img.compressed_bytes, img.encoding, img.bpc),
+                set(),
+            ).add(img.page)
+
+    repeated_objs = {k for k, pgs in obj_pages.items() if len(pgs) >= min_pages}
+    repeated_sigs = {k for k, pgs in sig_pages.items() if len(pgs) >= min_pages}
+    marked = 0
+    for img in candidates:
+        obj_key = (img.object_id, img.width, img.height)
+        sig_key = (img.width, img.height, img.compressed_bytes, img.encoding, img.bpc)
+        if (img.object_id and obj_key in repeated_objs) or (
+            img.compressed_bytes is not None and sig_key in repeated_sigs
+        ):
+            if not img.is_repeated_chrome:
+                img.is_repeated_chrome = True
+                marked += 1
+    return marked
+
+
 def residual_text_is_usable(residual_text: str, min_chars: int = 200) -> bool:
     """
     True when pdftotext residual looks like real document text.
@@ -688,6 +784,20 @@ def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
         if parts[-1].endswith("%") or parts[-1] == "-":
             compressed = _parse_size_token(parts[-2])
 
+        x_ppi = None
+        y_ppi = None
+        if len(parts) >= 14:
+            for idx_col, setter in ((12, "x"), (13, "y")):
+                try:
+                    val = float(parts[idx_col])
+                    if val > 0:
+                        if setter == "x":
+                            x_ppi = val
+                        else:
+                            y_ppi = val
+                except ValueError:
+                    pass
+
         images.append(
             PageImageInfo(
                 page=page,
@@ -700,6 +810,8 @@ def list_pdf_images(pdf_path: str | Path) -> List[PageImageInfo]:
                 bpc=bpc,
                 compressed_bytes=compressed,
                 stream_index=stream_index,
+                x_ppi=x_ppi,
+                y_ppi=y_ppi,
             )
         )
     return images
@@ -889,6 +1001,12 @@ def classify_page(
     overlay_only = residual_is_overlay_only(residual_text, residual_native_chars)
 
     all_imgs = list(page_images)
+    strip_count = _count_horizontal_strips(all_imgs)
+    if strip_count >= GOVBR_MIN_STRIPS and overlay_only:
+        for img in all_imgs:
+            if img.is_govbr_strip():
+                img.in_govbr_stack = True
+
     has_blank_scan = any(img.is_blank_page_image() for img in all_imgs)
     content_images = [
         img
@@ -899,7 +1017,6 @@ def classify_page(
             and not img.is_text_line_slice()
         )
     ]
-    strip_count = _count_horizontal_strips(all_imgs)
     has_full_page = any(img.is_full_page_scan() for img in content_images)
     has_content_figures = bool(content_images)
     max_coverage = max((img.coverage for img in content_images), default=0.0)
@@ -910,6 +1027,8 @@ def classify_page(
     usable_residual = residual_text_is_usable(
         residual_text, min_chars=residual_native_chars
     )
+    if has_full_page and usable_residual and embedded_ocr_is_corrupted(raw_text, residual_text):
+        usable_residual = False
     _ = residual_hybrid_chars  # kept for API compat; usability uses native floor
 
     _ = is_petition_like  # kept for API compat; usable text + figures is always hybrid
@@ -927,7 +1046,17 @@ def classify_page(
         # Either overlay+figures (scanned/photo) or no text/figures (vector form)
         page_class = "image_page"
     elif usable_residual:
-        page_class = "hybrid" if has_content_figures else "native"
+        if has_content_figures:
+            if (
+                all(img.is_full_page_scan() for img in content_images)
+                and residual_chars >= 400
+                and len(_RESIDUAL_WORD_RE.findall(residual_text)) >= 50
+            ):
+                page_class = "native"
+            else:
+                page_class = "hybrid"
+        else:
+            page_class = "native"
     elif residual_chars >= residual_native_chars and not has_full_page:
         # Long residual that failed usability (encoding soup) without a full-page
         # scan: OCR only when there are content figures; else keep native.
@@ -966,6 +1095,7 @@ def classify_pdf_pages(
     sumario: Optional[Dict] = None,
     full_page_coverage: float = 0.40,  # kept for API compat; geometry used instead
     medium_figure_coverage: float = 0.08,
+    layouts_out: Optional[Dict[int, Any]] = None,
 ) -> List[PageClassification]:
     """Classify every physical page given pdftotext output per page."""
     from core.pje_sumario import (
@@ -979,16 +1109,44 @@ def classify_pdf_pages(
 
     pdf_path = Path(pdf_path)
     all_images = list_pdf_images(pdf_path)
-    try:
-        from core.page_layout import attach_image_positions, load_pdf_layouts
-
-        attach_image_positions(all_images, load_pdf_layouts(pdf_path))
-    except Exception as exc:
-        logger.debug("Page layout attach skipped: %s", exc)
+    mark_repeated_images(all_images, min_pages=3)
 
     by_page: Dict[int, List[PageImageInfo]] = {}
     for img in all_images:
         by_page.setdefault(img.page, []).append(img)
+
+    layout_candidate_pages: List[int] = []
+    for idx, text in enumerate(page_texts, start=1):
+        p_imgs = by_page.get(idx)
+        if not p_imgs:
+            continue
+        residual_preview, _ = strip_pje_boilerplate(text or "")
+        if residual_is_overlay_only(residual_preview, residual_native_chars):
+            continue
+        non_scan_fig = any(
+            not img.is_repeated_chrome
+            and not img.is_logo_or_icon()
+            and not img.is_blank_page_image()
+            and not img.is_text_line_slice()
+            and not img.is_full_page_scan()
+            for img in p_imgs
+        )
+        borderline_full_scan = (
+            any(img.is_full_page_scan() and not img.is_blank_page_image() for img in p_imgs)
+            and len(residual_preview) < 400
+        )
+        if non_scan_fig or borderline_full_scan:
+            layout_candidate_pages.append(idx)
+
+    try:
+        from core.page_layout import attach_image_positions, load_pdf_layouts_for_pages
+
+        layouts = load_pdf_layouts_for_pages(pdf_path, layout_candidate_pages)
+        attach_image_positions(all_images, layouts)
+        if layouts_out is not None:
+            layouts_out.update(layouts)
+    except Exception as exc:
+        logger.debug("Page layout attach skipped: %s", exc)
 
     sumario = sumario or {}
     results: List[PageClassification] = []

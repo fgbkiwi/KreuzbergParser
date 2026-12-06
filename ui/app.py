@@ -1433,6 +1433,24 @@ class OCRApp:
             self.log_message(f"❌ Falha ao iniciar o motor OCR: {exc}", ft.Colors.RED)
             self.update_progress(0, "Falha ao iniciar o motor OCR")
         finally:
+            if enable_vlm:
+                try:
+                    from core.vlm_ocr import unload_ollama_model
+
+                    unload_ollama_model(
+                        base_url=(
+                            (engine.vlm_base_url if engine is not None else "")
+                            or vlm_preset.get("base_url")
+                            or None
+                        ),
+                        model=(
+                            (engine.vlm_model if engine is not None else "")
+                            or vlm_preset.get("model")
+                            or None
+                        ),
+                    )
+                except Exception:
+                    pass
             batch_time = time.time() - batch_start
             if cancelled:
                 self.log_message(

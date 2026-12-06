@@ -431,6 +431,77 @@ def resolve_entry_for_page(
     return matches[0]
 
 
+_NON_ID_PROSE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"procura[cç][aã]o|outorgante|outorgado|tabeli[aã]o|"
+    r"assembleia\s+geral|conselho\s+de\s+administra[cç][aã]o|"
+    r"estatuto|diretoria|cl[aá]usula|par[aá]grafo\s+[uú]nico|"
+    r"artigo\s+\d+|art\.\s*\d+|"
+    r"portador[a]?\s+d[ae]\s+carteira\s+de\s+identidade|"
+    r"voto\s+em\s+separado|eleitor(?:es)?|comiss[aã]o\s+eleitoral|"
+    r"devolu[cç][aã]o\s+eletr[oô]nica|correios"
+    r")\b"
+)
+
+_ID_PRIMARY_CUES = (
+    "carteira de identidade",
+    "documento de identificação",
+    "documento de identificacao",
+    "cédula de identidade",
+    "cedula de identidade",
+    "registro geral",
+)
+
+_ID_AUTHORITY_CUES = (
+    "válida em todo o território nacional",
+    "valida em todo o territorio nacional",
+    "secretaria de seguran",
+    "instituto de identifica",
+    "ministério da fazenda",
+    "ministerio da fazenda",
+    "comprovante de inscrição",
+    "comprovante de inscricao",
+    "filiação",
+    "filiacao",
+    "naturalidade",
+    "data de expedi",
+    "órgão expedidor",
+    "orgao expedidor",
+    "lei nº 7.116",
+    "lei n. 7.116",
+)
+
+
+def looks_like_identidade_text(text: str) -> bool:
+    """True only when text resembles an actual ID document, not legal prose."""
+    t = (text or "").lower().strip()
+    if not t or len(t) > 1500:
+        return False
+    if _NON_ID_PROSE_RE.search(t):
+        return False
+    if not any(cue in t for cue in _ID_PRIMARY_CUES):
+        return False
+    if any(cue in t for cue in _ID_AUTHORITY_CUES):
+        return True
+    head_lines = [ln.strip() for ln in t.splitlines() if ln.strip()][:3]
+    head = "\n".join(head_lines)
+    header_cues = (
+        "carteira de identidade",
+        "cédula de identidade",
+        "cedula de identidade",
+        "documento de identificação",
+        "documento de identificacao",
+    )
+    if any(cue in head for cue in header_cues):
+        if not re.search(
+            r"\b(?:portador[a]?|n[uú]mero\s+d[ae]|c[oó]pia\s+d[ae])\s+"
+            r"(?:da\s+|de\s+)?(?:carteira|c[eé]dula|documento)",
+            head,
+        ):
+            return True
+    return False
+
+
 def detect_doc_kind_from_text(text: str) -> Optional[str]:
     t = (text or "").lower()
     if not t.strip():
@@ -460,7 +531,7 @@ def detect_doc_kind_from_text(text: str) -> Optional[str]:
         "habilita" in t and ("cnh" in t or "driver license" in t)
     ):
         return "cnh"
-    if "documento de identificação" in t or "carteira de identidade" in t:
+    if looks_like_identidade_text(t):
         return "identidade"
     return None
 

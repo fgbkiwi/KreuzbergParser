@@ -14,6 +14,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -50,8 +51,9 @@ from core.page_classifier import (
 )
 from core.page_layout import (
     LayoutRect,
+    attach_image_positions,
     is_duplicate_figure_text,
-    load_pdf_layouts,
+    load_pdf_layouts_for_pages,
     native_text_covers_rect,
 )
 from core.pje_sumario import (
@@ -123,7 +125,10 @@ class KreuzbergOCREngine:
         self._paddle_native_cuda_error: Optional[BaseException] = None
         # Imagens cujo OCR na GPU falhou por falta de VRAM e foi refeito na CPU.
         self._gpu_oom_cpu_retries = 0
-        self._vlm_describe_cache: Dict[str, str] = {}
+        self._vlm_describe_cache: OrderedDict[str, str] = OrderedDict()
+        self._figure_ocr_cache: OrderedDict[
+            str, Tuple[str, bool, Optional[str], List[str]]
+        ] = OrderedDict()
         self._sumario = {}
         self._layouts = {}
         self.enable_template_extraction = bool(
@@ -199,7 +204,6 @@ class KreuzbergOCREngine:
         orig_vlm_url = self.vlm_base_url
         orig_vlm_model = self.vlm_model
         self._gpu_oom_cpu_retries = 0
-        self._vlm_describe_cache = {}
 
         processo = (
             extract_cnj_process_number(pdf_path=pdf_path) or pdf_path.stem
@@ -283,6 +287,7 @@ class KreuzbergOCREngine:
             self._sumario = load_sumario_for_pdf(pdf_path, page_texts)
             logger.info("SUMÁRIO entries: %s", len(self._sumario))
 
+            self._layouts = {}
             classifications = classify_pdf_pages(
                 pdf_path,
                 page_texts,
@@ -291,6 +296,7 @@ class KreuzbergOCREngine:
                 sumario=self._sumario,
                 full_page_coverage=self.config.FULL_PAGE_IMAGE_COVERAGE,
                 medium_figure_coverage=self.config.MEDIUM_FIGURE_COVERAGE,
+                layouts_out=self._layouts,
             )
             apply_letterhead_strip(
                 classifications,
@@ -298,7 +304,6 @@ class KreuzbergOCREngine:
                     getattr(self.config, "LETTERHEAD_REPEAT_MIN_PAGES", 3)
                 ),
             )
-            self._layouts = load_pdf_layouts(pdf_path)
 
             native_n = sum(1 for c in classifications if c.page_class == "native")
             hybrid_n = sum(1 for c in classifications if c.page_class == "hybrid")
@@ -620,12 +625,15 @@ class KreuzbergOCREngine:
                 page_images=classification.images,
             )
 
+        surviving: List[Tuple[Path, Optional[Any], bytes, str]] = []
         for path in saved:
             if path.stat().st_size < 3000:
                 continue
             info = self._image_info_for_path(path, classification.images)
             if info is not None and (
-                info.is_logo_or_icon() or info.is_banner_or_footer_image()
+                info.is_repeated_chrome
+                or info.is_logo_or_icon()
+                or info.is_banner_or_footer_image()
             ):
                 continue
             if info is None:
@@ -647,13 +655,50 @@ class KreuzbergOCREngine:
             if self._figure_is_native_text_line(info, body):
                 # Faixa da altura de uma linha: o texto nativo já a contém.
                 continue
-            image_paths.append(str(path))
-            ocr_text = ""
-            table_mds: List[str] = []
             try:
-                ocr_text, has_tables, _lang, table_mds = self._ocr_image_file(
-                    path, prefer_tables=True, dpi_hint=300
+                raw_bytes = path.read_bytes()
+            except OSError as exc:
+                logger.warning(
+                    "Hybrid figure read failed page %s (%s): %s",
+                    classification.page,
+                    path.name,
+                    exc,
                 )
+                continue
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            image_paths.append(str(path))
+            surviving.append((path, info, raw_bytes, digest))
+
+        fig_cache = getattr(self, "_figure_ocr_cache", None)
+        ocr_by_idx: Dict[int, Tuple[str, bool, Optional[str], List[str]]] = {}
+        uncached_indices: List[int] = []
+        for idx, (_path, _info, _raw, digest) in enumerate(surviving):
+            if fig_cache is not None and digest in fig_cache:
+                if isinstance(fig_cache, OrderedDict):
+                    fig_cache.move_to_end(digest)
+                ocr_by_idx[idx] = fig_cache[digest]
+            else:
+                uncached_indices.append(idx)
+
+        if len(uncached_indices) >= 2 and self._can_batch_ocr(uncached_indices):
+            batch_items = [
+                (surviving[idx][0], surviving[idx][2]) for idx in uncached_indices
+            ]
+            batch_tuples = self._ocr_image_bytes_batch(batch_items, prefer_tables=True)
+            if batch_tuples is not None and len(batch_tuples) == len(uncached_indices):
+                for idx, tup in zip(uncached_indices, batch_tuples):
+                    ocr_by_idx[idx] = tup
+                    if fig_cache is not None:
+                        self._cache_put(fig_cache, surviving[idx][3], tup)
+                uncached_indices = []
+
+        for idx in uncached_indices:
+            path, _info, _raw, digest = surviving[idx]
+            try:
+                tup = self._ocr_image_file(path, prefer_tables=True, dpi_hint=300)
+                ocr_by_idx[idx] = tup
+                if fig_cache is not None:
+                    self._cache_put(fig_cache, digest, tup)
             except Exception as exc:
                 logger.warning(
                     "Hybrid figure OCR failed page %s (%s): %s",
@@ -661,9 +706,12 @@ class KreuzbergOCREngine:
                     path.name,
                     exc,
                 )
-                has_tables = False
-                ocr_text = ""
-                table_mds = []
+                ocr_by_idx[idx] = ("", False, None, [])
+
+        for idx, (path, info, _raw, _digest) in enumerate(surviving):
+            ocr_text, has_tables, _lang, table_mds = ocr_by_idx.get(
+                idx, ("", False, None, [])
+            )
 
             if self._ocr_text_is_usable(ocr_text):
                 if is_duplicate_figure_text(ocr_text, body):
@@ -782,6 +830,30 @@ class KreuzbergOCREngine:
 
         # Resolve kind: sumario first, then OCR keywords
         kind = refine_kind(kind, body) or detect_doc_kind_from_text(body)
+        if (
+            not ocr_failed
+            and self.mode == ProcessingMode.PADDLE_GPU
+            and png_bytes
+            and kind not in FORM_KINDS
+        ):
+            tiled = self._maybe_retile_dense_or_oversized(
+                png_bytes=png_bytes,
+                ocr_text=ocr_text,
+                page_num=classification.page,
+                prefer_tables=prefer_tables,
+                form_kind=kind,
+            )
+            if tiled is not None:
+                t_text, t_has, t_lang, t_tables = tiled
+                if len(t_text) >= 0.7 * len(ocr_text or ""):
+                    ocr_text = t_text
+                    body = t_text.strip()
+                    has_tables = has_tables or t_has
+                    if t_lang and not language:
+                        language = t_lang
+                    if t_tables:
+                        table_mds = t_tables
+                    kind = refine_kind(kind, body) or detect_doc_kind_from_text(body)
         ocr_folio = prefer_process_folio(
             collect_fls_numbers(ocr_text) + collect_fls_numbers(body)
         )
@@ -826,10 +898,11 @@ class KreuzbergOCREngine:
 
         extraction_source = None
         images_described = 0
+        rejected_identidade = classification.doc_kind == "identidade" and kind is None
         use_structured = self.enable_template_extraction and (
             kind in FORM_KINDS
             or kind in TEMPLATE_KINDS
-            or classification.force_image_ocr
+            or (classification.force_image_ocr and not rejected_identidade)
         )
         if use_structured and png_bytes:
             try:
@@ -901,6 +974,7 @@ class KreuzbergOCREngine:
             not self._ocr_text_is_usable(body)
             and extraction_source != "vlm"
             and not self._structured_form_extracted(extraction_source, kind)
+            and not self._is_blank_pje_stamp_page(classification, raw_text, ocr_text)
         ):
             # Full-page photo / scan with no usable OCR and not a filled form →
             # describe the scene with Qwen3-VL instead of leaving the page empty.
@@ -950,6 +1024,18 @@ class KreuzbergOCREngine:
             return int(self.mode_config.get("dpi_form", self.config.DPI_FORM_DEFAULT))
         return int(self.mode_config.get("dpi", 300))
 
+    @staticmethod
+    def _mime_type_for_path(path: Path) -> str:
+        suffix = path.suffix.lower()
+        return {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".tif": "image/tiff",
+            ".tiff": "image/tiff",
+            ".webp": "image/webp",
+        }.get(suffix, "image/png")
+
     def _ocr_image_file(
         self,
         path: Path,
@@ -958,15 +1044,7 @@ class KreuzbergOCREngine:
         dpi_hint: int = 300,
     ):
         data = path.read_bytes()
-        suffix = path.suffix.lower()
-        mime = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".tif": "image/tiff",
-            ".tiff": "image/tiff",
-            ".webp": "image/webp",
-        }.get(suffix, "image/png")
+        mime = self._mime_type_for_path(path)
         _ = dpi_hint
         force_tesseract = prefer_tables and self.mode_config.get("backend") == "tesseract"
         return self._ocr_png_bytes(
@@ -975,6 +1053,181 @@ class KreuzbergOCREngine:
             mime_type=mime,
             force_tesseract=force_tesseract,
         )
+
+    def _ocr_image_bytes_batch(
+        self,
+        items: Sequence[Tuple[Path, bytes]],
+        *,
+        prefer_tables: bool,
+    ) -> Optional[List[Tuple[str, bool, Optional[str], List[str]]]]:
+        if len(items) < 2:
+            return None
+        raw_list = [raw for _p, raw in items]
+        if self.mode_config.get("backend") == "rapidocr":
+            from core.rapid_ocr import ocr_png_batch as rapid_ocr_batch
+
+            return rapid_ocr_batch(
+                raw_list,
+                rec_batch_num=self._adaptive_rec_batch_num(),
+            )
+        if not hasattr(kreuzberg, "batch_extract_bytes_sync"):
+            return None
+        extraction_config, _extra_kwargs = self._build_extraction_config(
+            force_ocr=True,
+            prefer_tables=prefer_tables,
+        )
+        mime_types = [self._mime_type_for_path(path) for path, _raw in items]
+        try:
+            results = kreuzberg.batch_extract_bytes_sync(
+                raw_list, mime_types, config=extraction_config
+            )
+        except Exception as exc:
+            logger.debug("Hybrid figure batch_extract_bytes_sync failed: %s", exc)
+            return None
+        if not results or len(results) != len(items):
+            return None
+        return [self._ocr_result_tuple(item) for item in results]
+
+    @staticmethod
+    def _split_raster_into_tiles(
+        png_bytes: bytes,
+        *,
+        cols: int = 2,
+        rows: int = 2,
+        overlap_px: int = 40,
+    ) -> Optional[List[bytes]]:
+        """Split a large raster into overlapping PNG tiles in column-major reading order."""
+        if not png_bytes or (cols <= 1 and rows <= 1):
+            return None
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(png_bytes)) as img:
+                w, h = img.size
+                if w < 200 or h < 200:
+                    return None
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                tiles: List[bytes] = []
+                col_w = w / float(cols)
+                row_h = h / float(rows)
+                for c in range(cols):
+                    x0 = max(0, int(round(c * col_w)) - (overlap_px if c > 0 else 0))
+                    x1 = min(w, int(round((c + 1) * col_w)) + (overlap_px if c + 1 < cols else 0))
+                    for r in range(rows):
+                        y0 = max(0, int(round(r * row_h)) - (overlap_px if r > 0 else 0))
+                        y1 = min(h, int(round((r + 1) * row_h)) + (overlap_px if r + 1 < rows else 0))
+                        crop = img.crop((x0, y0, x1, y1))
+                        buf = BytesIO()
+                        crop.save(buf, format="PNG")
+                        tiles.append(buf.getvalue())
+                return tiles
+        except Exception:
+            return None
+
+    @staticmethod
+    def _tile_grid_for_size(w: int, h: int) -> Tuple[int, int]:
+        if w >= 2200 and h < 2200:
+            return 2, 1
+        if h >= 2200 and w < 2200:
+            return 1, 2
+        return 2, 2
+
+    def _ocr_raster_tiled(
+        self,
+        png_bytes: bytes,
+        *,
+        cols: int,
+        rows: int,
+        prefer_tables: bool,
+        form_kind: Optional[str],
+    ) -> Optional[Tuple[str, bool, Optional[str], List[str]]]:
+        tiles = self._split_raster_into_tiles(png_bytes, cols=cols, rows=rows)
+        if not tiles:
+            return None
+        from types import SimpleNamespace
+
+        pseudo = [
+            SimpleNamespace(doc_kind=form_kind, force_image_ocr=prefer_tables)
+        ] * len(tiles)
+        results = self._ocr_png_batch(tiles, pseudo)
+        if not results or len(results) != len(tiles):
+            results = []
+            for tile in tiles:
+                try:
+                    results.append(
+                        self._ocr_png_bytes(
+                            tile,
+                            prefer_tables=prefer_tables,
+                            form_kind=form_kind,
+                        )
+                    )
+                except Exception:
+                    return None
+
+        merged_lines: List[str] = []
+        has_tables = False
+        language: Optional[str] = None
+        table_mds: List[str] = []
+        for t_text, t_has, t_lang, t_tables in results:
+            has_tables = has_tables or t_has
+            if t_lang and not language:
+                language = t_lang
+            if t_tables:
+                table_mds.extend(t_tables)
+            lines = [ln.rstrip() for ln in (t_text or "").splitlines() if ln.strip()]
+            if not lines:
+                continue
+            if merged_lines:
+                tail = set(merged_lines[-4:])
+                while lines and lines[0] in tail:
+                    lines.pop(0)
+            merged_lines.extend(lines)
+        return "\n".join(merged_lines).strip(), has_tables, language, table_mds
+
+    def _maybe_retile_dense_or_oversized(
+        self,
+        *,
+        png_bytes: bytes,
+        ocr_text: str,
+        page_num: int,
+        prefer_tables: bool,
+        form_kind: Optional[str],
+    ) -> Optional[Tuple[str, bool, Optional[str], List[str]]]:
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(png_bytes)) as img:
+                w, h = img.size
+        except Exception:
+            return None
+
+        min_side = int(getattr(self.config, "OVERSIZED_TILE_MIN_SIDE", 4200))
+        min_pixels = int(getattr(self.config, "OVERSIZED_TILE_MIN_PIXELS", 13_000_000))
+        min_dense_chars = int(getattr(self.config, "DENSE_PAGE_RETILE_MIN_CHARS", 15_000))
+        is_oversized = max(w, h) >= min_side or (w * h) >= min_pixels
+        is_dense = len(ocr_text or "") >= min_dense_chars
+        if not (is_oversized or is_dense):
+            return None
+
+        cols, rows = self._tile_grid_for_size(w, h)
+        tiled = self._ocr_raster_tiled(
+            png_bytes,
+            cols=cols,
+            rows=rows,
+            prefer_tables=prefer_tables,
+            form_kind=form_kind,
+        )
+        if tiled is not None:
+            logger.info(
+                "Página %s re-OCR em grade (%s×%s) para texto denso/amplo",
+                page_num,
+                cols,
+                rows,
+            )
+        return tiled
 
     def _ocr_png_bytes(
         self,
@@ -1543,7 +1796,7 @@ class KreuzbergOCREngine:
             )
             return None
 
-        figures: List[Tuple[float, float, int, Path]] = []
+        raw_figures: List[Tuple[int, Path, Any]] = []
         for order, path in enumerate(saved):
             try:
                 if path.stat().st_size < 3000:
@@ -1557,12 +1810,27 @@ class KreuzbergOCREngine:
                 continue
             if info is None or not info.is_content_figure():
                 continue
+            raw_figures.append((order, path, info))
+
+        if len(raw_figures) < 2:
+            return None
+
+        if any(info.y is None for _order, _path, info in raw_figures):
+            try:
+                page_layouts = load_pdf_layouts_for_pages(
+                    pdf_path, [classification.page]
+                )
+                attach_image_positions(classification.images, page_layouts)
+            except Exception:
+                logger.debug(
+                    "Lazy layout attach skipped page %s", classification.page, exc_info=True
+                )
+
+        figures: List[Tuple[float, float, int, Path]] = []
+        for order, path, info in raw_figures:
             y = float(info.y) if info.y is not None else 10_000.0
             x = float(info.x) if info.x is not None else 0.0
             figures.append((y, x, order, path))
-
-        if len(figures) < 2:
-            return None
 
         figures.sort(key=lambda item: (item[0], item[1], item[2]))
         prepared: List[Dict] = []
@@ -1642,6 +1910,63 @@ class KreuzbergOCREngine:
             "has_tables": has_tables,
         }
 
+    @staticmethod
+    def _cache_put(cache: dict, key: str, value: Any, max_size: int = 512) -> None:
+        cache[key] = value
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+        while len(cache) > max_size:
+            if isinstance(cache, OrderedDict):
+                cache.popitem(last=False)
+            else:
+                cache.pop(next(iter(cache)))
+
+    @staticmethod
+    def _looks_like_non_evidentiary_graphic(raw: bytes) -> bool:
+        """Skip tiny icons, 1-bit stamps/QR codes/brasões, and wide banners before VLM."""
+        if not raw:
+            return True
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw)) as img:
+                w, h = img.size
+                mode = img.mode
+        except Exception:
+            return False
+        if w <= 0 or h <= 0:
+            return True
+        if max(w, h) <= 150:
+            return True
+        if mode == "1" and max(w, h) <= 600:
+            return True
+        if (w / float(h)) >= 4.0 and h <= 250:
+            return True
+        return False
+
+    def _is_blank_pje_stamp_page(
+        self,
+        classification,
+        raw_text: str,
+        ocr_text: str,
+    ) -> bool:
+        """True for empty PJe cover/separator sheets with only electronic stamp overlay."""
+        if getattr(classification, "subtype", "") != "vector_outline":
+            return False
+        if getattr(classification, "content_images", None):
+            return False
+        stamp = getattr(classification, "stamp", None)
+        has_pje_stamp = bool(
+            stamp
+            and (
+                stamp.signature
+                or stamp.document_number
+                or (stamp.fls is not None and bool((raw_text or "").strip()))
+            )
+        )
+        return has_pje_stamp and not self._ocr_text_is_usable(ocr_text)
+
     def _maybe_describe_image(
         self,
         png_or_path: bytes | Path | str,
@@ -1655,7 +1980,8 @@ class KreuzbergOCREngine:
         if not self._image_description_enabled():
             return None
 
-        if isinstance(png_or_path, (bytes, bytearray)):
+        is_file_figure = not isinstance(png_or_path, (bytes, bytearray))
+        if not is_file_figure:
             raw = bytes(png_or_path)
         else:
             path = Path(png_or_path)
@@ -1670,19 +1996,29 @@ class KreuzbergOCREngine:
                 )
                 return None
 
-        png_bytes = self._bytes_as_png(raw)
-        if not png_bytes:
+        if is_file_figure and self._looks_like_non_evidentiary_graphic(raw):
+            logger.debug(
+                "Página %s: figura ignorada pelo filtro visual pré-VLM (%s)",
+                page,
+                label or "-",
+            )
             return None
 
         cache = getattr(self, "_vlm_describe_cache", None)
-        digest = hashlib.sha256(png_bytes).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
         if cache is not None and digest in cache:
+            if isinstance(cache, OrderedDict):
+                cache.move_to_end(digest)
             logger.debug(
                 "Página %s: descrição reutilizada do cache VLM (%s)",
                 page,
                 label or digest[:8],
             )
-            return cache[digest]
+            return cache[digest] or None
+
+        png_bytes = self._bytes_as_png(raw)
+        if not png_bytes:
+            return None
 
         which = "imagem"
         if index is not None and total:
@@ -1695,7 +2031,7 @@ class KreuzbergOCREngine:
             f" — {label}" if label else "",
         )
         try:
-            from core.vlm_ocr import describe_image
+            from core.vlm_ocr import describe_image, was_last_describe_ignored
 
             caption = describe_image(
                 png_bytes,
@@ -1703,7 +2039,9 @@ class KreuzbergOCREngine:
                 model=self.vlm_model or None,
             )
             if caption and cache is not None:
-                cache[digest] = caption
+                self._cache_put(cache, digest, caption)
+            elif caption is None and cache is not None and was_last_describe_ignored():
+                self._cache_put(cache, digest, "")
             return caption
         except Exception as exc:
             logger.warning(
@@ -1936,10 +2274,11 @@ class KreuzbergOCREngine:
                 continue
             body = (ocr_text or "").strip() or (classification.residual_text or "").strip()
             kind = refine_kind(classification.doc_kind, body) or detect_doc_kind_from_text(body)
+            rejected_identidade = classification.doc_kind == "identidade" and kind is None
             if (
                 kind in FORM_KINDS
                 or kind in TEMPLATE_KINDS
-                or classification.force_image_ocr
+                or (classification.force_image_ocr and not rejected_identidade)
             ):
                 jobs.append((i, png_bytes, kind, body))
 

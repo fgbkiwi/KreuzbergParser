@@ -138,6 +138,10 @@ class Config:
     # ===== OCR MODE CONFIGURATIONS =====
     # Default DPI for identity / standardized labor forms (TRCT, CD/SD, etc.)
     DPI_FORM_DEFAULT = 300
+    # Broadsheet / dense tiny-print raster tiling thresholds (PaddleOCR GPU)
+    OVERSIZED_TILE_MIN_SIDE = 4200
+    OVERSIZED_TILE_MIN_PIXELS = 13_000_000
+    DENSE_PAGE_RETILE_MIN_CHARS = 15_000
 
     MODE_CONFIGS = {
         ProcessingMode.GPU: {
@@ -250,11 +254,11 @@ class Config:
     VLM_MODEL = os.environ.get("VLM_MODEL", "qwen3-vl:8b-instruct")
     VLM_API_KEY = os.environ.get("VLM_API_KEY", os.environ.get("NVIDIA_API_KEY", ""))
     VLM_TIMEOUT_S = float(os.environ.get("VLM_TIMEOUT_S", "90"))
-    VLM_DESCRIBE_MAX_SIDE = int(os.environ.get("VLM_DESCRIBE_MAX_SIDE", "1024"))
+    VLM_DESCRIBE_MAX_SIDE = int(os.environ.get("VLM_DESCRIBE_MAX_SIDE", "768"))
     VLM_PARSE_MAX_SIDE = int(os.environ.get("VLM_PARSE_MAX_SIDE", "1600"))
     OLLAMA_DESCRIBE_NUM_CTX = int(os.environ.get("OLLAMA_DESCRIBE_NUM_CTX", "4096"))
     OLLAMA_PARSE_NUM_CTX = int(os.environ.get("OLLAMA_PARSE_NUM_CTX", "8192"))
-    OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "2m")
+    OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "10m")
     VLM_PRESETS = {
         "off": {
             "label": "Desligado (só templates)",

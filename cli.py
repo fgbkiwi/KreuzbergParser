@@ -158,6 +158,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             detach_process_log_file()
 
+    if enable_vlm:
+        try:
+            from core.vlm_ocr import unload_ollama_model
+
+            unload_ollama_model(
+                base_url=engine.vlm_base_url or vlm_preset.get("base_url") or None,
+                model=engine.vlm_model or vlm_preset.get("model") or None,
+            )
+        except Exception:
+            pass
+
     return 1 if failures else 0
 
 

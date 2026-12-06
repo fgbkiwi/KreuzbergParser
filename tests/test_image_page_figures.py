@@ -483,6 +483,123 @@ class ImagePageFigureTests(unittest.TestCase):
         self.assertNotIn("Receituario", result["text"])
         self.assertIn("texto nativo da peticao", result["text"])
 
+    def test_blank_pje_vector_outline_page_skips_vlm_description(self):
+        from core.page_classifier import PJeStampMeta
+
+        self._patch_extract([])
+        cls = _classification([], page=263)
+        cls.subtype = "vector_outline"
+        cls.stamp = PJeStampMeta(
+            fls=263,
+            signature="Documento assinado eletronicamente por FULANO - b17bd3a",
+        )
+        raw_stamp = "Fls.: 263\nDocumento assinado eletronicamente por FULANO - b17bd3a"
+        result = self.engine._process_image_page(
+            self.images_dir / "doc.pdf",
+            cls,
+            self.images_dir,
+            raw_text=raw_stamp,
+            png_bytes=PNG,
+            raster_path=self.images_dir / "raster_page_0263.png",
+            ocr_tuple=(STAMP, False, "por", []),
+        )
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("Descrição da imagem", result["text"])
+        self.assertEqual(result["images_described"], 0)
+
+    def test_maybe_describe_image_caches_ignorar_and_filters_non_evidentiary_graphics(self):
+        import io
+        from collections import OrderedDict
+        from PIL import Image
+
+        engine = _engine()
+        engine._vlm_describe_cache = OrderedDict()
+
+        # 1-bit monochrome badge/QR graphic file should be skipped before VLM
+        mono_path = self.images_dir / "badge.png"
+        Image.new("1", (430, 470), 1).save(mono_path, format="PNG")
+        with patch("core.vlm_ocr.describe_image") as describe:
+            res_mono = engine._maybe_describe_image(mono_path, page=10, label="badge.png")
+        self.assertIsNone(res_mono)
+        describe.assert_not_called()
+
+        # Explicit [IGNORAR] should be cached as empty and not re-queried
+        photo_bytes = io.BytesIO()
+        Image.new("RGB", (500, 400), (120, 80, 60)).save(photo_bytes, format="PNG")
+        raw_photo = photo_bytes.getvalue()
+
+        with (
+            patch("core.vlm_ocr.describe_image", return_value=None) as describe,
+            patch("core.vlm_ocr.was_last_describe_ignored", return_value=True),
+        ):
+            first = engine._maybe_describe_image(raw_photo, page=11, label="p11")
+            second = engine._maybe_describe_image(raw_photo, page=12, label="p12")
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        describe.assert_called_once()
+
+    def test_hybrid_caches_and_batches_multiple_figures(self):
+        from collections import OrderedDict
+
+        self.engine._figure_ocr_cache = OrderedDict()
+        img1 = _image(0, x=40, y=100, page=5)
+        img2 = _image(1, x=40, y=450, page=5)
+        p1 = self._write("hybrid_0005-000.jpg", size=8000)
+        p2 = self._write("hybrid_0005-001.jpg", size=9000)
+        # Write distinct contents so digests differ
+        p1.write_bytes(b"\xff\xd8" + b"A" * 8000)
+        p2.write_bytes(b"\xff\xd8" + b"B" * 8000)
+
+        cls = _classification([img1, img2], page=5)
+        cls.page_class = "hybrid"
+        cls.residual_text = "corpo da peticao"
+        self.engine._layouts = {}
+        self._patch_extract([p1, p2])
+
+        batch_calls = []
+
+        def fake_batch(items, *, prefer_tables):
+            batch_calls.append((len(items), prefer_tables))
+            return [
+                (FIGURE_TEXT + " fig1", False, "por", []),
+                (FIGURE_TEXT + " fig2", False, "por", []),
+            ]
+
+        self.engine._can_batch_ocr = lambda _seq: True
+        self.engine._ocr_image_bytes_batch = fake_batch
+
+        res1 = self.engine._process_hybrid_page(
+            self.images_dir / "doc.pdf", cls, self.images_dir, ""
+        )
+        self.assertEqual(batch_calls, [(2, True)])
+        self.assertIn("fig1", res1["text"])
+        self.assertIn("fig2", res1["text"])
+
+        # Second run with identical image bytes hits _figure_ocr_cache
+        res2 = self.engine._process_hybrid_page(
+            self.images_dir / "doc.pdf", cls, self.images_dir, ""
+        )
+        self.assertEqual(len(batch_calls), 1)
+        self.assertIn("fig1", res2["text"])
+
+    def test_split_raster_into_tiles_column_major_with_overlap(self):
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (4400, 3200), "white").save(buf, format="PNG")
+        tiles = KreuzbergOCREngine._split_raster_into_tiles(
+            buf.getvalue(), cols=2, rows=2, overlap_px=40
+        )
+        self.assertIsNotNone(tiles)
+        self.assertEqual(len(tiles), 4)
+        sizes = []
+        for t in tiles:
+            with Image.open(io.BytesIO(t)) as im:
+                sizes.append(im.size)
+        # Overlap adds 40px on each interior edge (2240 x 1640 per tile)
+        self.assertEqual(sizes, [(2240, 1640)] * 4)
+
 
 class DescriptionHeadingTests(unittest.TestCase):
     def test_single_heading_stays_unnumbered(self):

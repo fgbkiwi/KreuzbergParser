@@ -37,6 +37,57 @@ _PROC_NUM_LINE_RE = re.compile(
 _FIGURE_HEADING_RE = re.compile(
     r"(?mi)^###\s*Quadro\s*/\s*figura\s+\d+\s*$"
 )
+_TABULAR_TOKEN_RE = re.compile(
+    r"(?:\d{1,3}(?:\.\d{3})*,\d{2}|\b\d{2}/\d{2}/\d{4}\b)"
+)
+_SUMARIO_ROW_LINE_RE = re.compile(r"^[0-9a-f]{7}\s+\d{2}/\d{2}/\d{4}", re.I)
+_HTML_TABLE_PREFIXES = (
+    "<table",
+    "</table",
+    "<tr",
+    "</tr",
+    "<td",
+    "</td",
+    "<th",
+    "</th",
+    "<thead",
+    "</thead",
+    "<tbody",
+    "</tbody",
+)
+
+
+def _normalize_layout_whitespace(body: str) -> str:
+    """Collapse pdftotext -layout horizontal padding while preserving tables and code blocks."""
+    if not body:
+        return ""
+    out: List[str] = []
+    in_code_fence = False
+    for line in body.splitlines():
+        lstrip = line.lstrip()
+        if lstrip.startswith("```"):
+            in_code_fence = not in_code_fence
+            out.append(line.rstrip())
+            continue
+        if in_code_fence:
+            out.append(line.rstrip())
+            continue
+        stripped = line.strip()
+        if not stripped:
+            out.append("")
+            continue
+        if stripped.startswith("|") or stripped.lower().startswith(_HTML_TABLE_PREFIXES):
+            out.append(line.rstrip())
+            continue
+        is_tabular = (
+            len(_TABULAR_TOKEN_RE.findall(stripped)) >= 2
+            or bool(_SUMARIO_ROW_LINE_RE.match(stripped))
+        )
+        if is_tabular:
+            out.append(re.sub(r"[ \t]{3,}", "  ", stripped))
+        else:
+            out.append(re.sub(r"[ \t]{2,}", " ", stripped))
+    return "\n".join(out)
 
 
 class MarkdownConverter:
@@ -275,6 +326,7 @@ class MarkdownConverter:
             out_lines.append(line)
 
         body = "\n".join(out_lines)
+        body = _normalize_layout_whitespace(body)
         body = re.sub(r"\n{3,}", "\n\n", body).strip()
 
         if keep_signature:
