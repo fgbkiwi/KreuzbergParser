@@ -25,7 +25,7 @@ httpcore==1.0.9
     # via httpx
 httpx==0.29.0
     # via flet
-idna==3.21
+idna==3.22
     # via
     #   anyio
     #   httpx
@@ -44,23 +44,25 @@ numpy==2.5.5
     #   opencv-python-headless
     #   rapidocr
     #   shapely
-nvidia-cublas==13.10.1.6
+nvidia-cublas==13.11.0.59
     # via nvidia-cudnn-cu13
-nvidia-cuda-nvrtc==13.5.37
+nvidia-cuda-nvrtc==13.5.79
     # via
     #   nvidia-cublas
     #   onnxruntime-gpu
-nvidia-cuda-runtime==13.5.37
-    # via onnxruntime-gpu
+nvidia-cuda-runtime==13.5.76
+    # via
+    #   nvidia-curand
+    #   onnxruntime-gpu
 nvidia-cudnn-cu13==9.29.0.40
     # via onnxruntime-gpu
-nvidia-cufft==12.5.0.14
+nvidia-cufft==12.5.0.65
     # via onnxruntime-gpu
-nvidia-curand==10.4.5.25
+nvidia-curand==10.4.5.76
     # via onnxruntime-gpu
-nvidia-ml-py==13.615.71
+nvidia-ml-py==13.620.70
     # via -r requirements.in
-nvidia-nvjitlink==13.5.37
+nvidia-nvjitlink==13.5.79
     # via nvidia-cufft
 oauthlib==4.0.1
     # via flet
@@ -81,7 +83,7 @@ pillow==13.0.0
     #   -r requirements.in
     #   pytesseract
     #   rapidocr
-protobuf==7.36.2
+protobuf==7.37.0
     # via onnxruntime-gpu
 psutil==7.2.2
     # via -r requirements.in
@@ -97,9 +99,9 @@ pyyaml==6.0.4
     # via
     #   omegaconf
     #   rapidocr
-rapidocr==3.10.0
+rapidocr==3.10.1
     # via -r requirements.in
-regex==2026.12.2
+regex==2026.12.10
     # via tiktoken
 repath==0.9.0
     # via flet
