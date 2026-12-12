@@ -2,6 +2,7 @@
 Core modules initialization
 """
 from .kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
+from .manifest import build_manifest, manifest_path_for, write_manifest
 from .markdown_converter import MarkdownConverter
 from .form_templates import try_structured_extraction, ExtractionResult
 from .vlm_ocr import parse_page_image, reset_vlm_health, vlm_available
@@ -20,6 +21,9 @@ from .pje_sumario import (
 __all__ = [
     "KreuzbergOCREngine",
     "ProcessingCancelledError",
+    "build_manifest",
+    "manifest_path_for",
+    "write_manifest",
     "MarkdownConverter",
     "try_structured_extraction",
     "ExtractionResult",

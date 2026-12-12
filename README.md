@@ -104,6 +104,10 @@ O pipeline é afinado para PDFs exportados pelo **PJe-JT**:
 - **Assinaturas digitais do PJe** são preservadas só na **última página** de cada documento dentro do PDF
 - Objetivo: menos ruído repetido e **economia de tokens** quando o `.md` for consumido por um LLM
 
+### 🧾 Manifesto dos documentos
+
+Junto de cada Markdown (tanto pela interface gráfica quanto pelo `cli.py`) é gravado um `<nome>.manifesto.json`: para cada página, informa o ID do documento do PJe, o tipo documental e o título que constam do SUMÁRIO, as folhas (`fls`), a data de assinatura, a classe da página e se o OCR falhou. Com ele, ferramentas consumidoras (como o Yaguareté) sabem onde começa e termina cada peça processual sem reprocessar o PDF.
+
 ### 📦 Conversão em batch
 
 **Batch** (ou conversão em lote) significa processar **vários PDFs de uma vez**, em sequência, sem precisar abrir e converter cada arquivo individualmente.
@@ -448,6 +452,7 @@ A interface gráfica será aberta automaticamente.
 KreuzbergParser/
 │
 ├── main.py                      # Entry point (+ APP_VERSION)
+├── cli.py                       # Interface em linha de comando (headless / batch)
 ├── config.py                    # Configuração (modos, VLM, templates)
 ├── _kreuzberg_launcher.py       # Entry point dos instaladores (Pynsist / .deb)
 ├── kreuzberg_parser_pynsist.cfg # Config Pynsist
@@ -463,6 +468,7 @@ KreuzbergParser/
 │   ├── kreuzberg_engine.py     # Engine OCR + roteamento template/VLM
 │   ├── page_classifier.py      # nativa / híbrida / image_page
 │   ├── pje_sumario.py          # SUMÁRIO PJe
+│   ├── manifest.py             # Manifesto JSON página a página (<nome>.manifesto.json)
 │   ├── form_layout.py          # TSV Tesseract + grade
 │   ├── form_templates.py       # TRCT / ficha / recibo / FGTS
 │   ├── labor_forms.py          # Formatadores leves por tipo

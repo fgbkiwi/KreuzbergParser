@@ -23,6 +23,7 @@ prepare_paddle_gpu_runtime()
 
 from config import Config, ProcessingMode
 from core.kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
+from core.manifest import write_manifest
 from core.markdown_converter import MarkdownConverter
 from utils.logger import detach_process_log_file, setup_logger
 from utils.poppler import ensure_poppler
@@ -45,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=None,
-        help="Pasta de destino para os arquivos .md (padrão: mesma pasta de cada PDF).",
+        help="Pasta de destino para os arquivos .md e .manifesto.json (padrão: mesma pasta de cada PDF).",
     )
     parser.add_argument(
         "--mode",
@@ -143,9 +144,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             dt_suffix = time.strftime("%Y-%m-%d_%H-%M-%S")
             out_path = out_dir / f"{pdf_path.stem}_ocr_{run_suffix}_{dt_suffix}.md"
             md_path = converter.convert_to_markdown(result, str(out_path))
+            manifest_path = None
+            try:
+                manifest_path = write_manifest(
+                    result, md_path, getattr(engine, "_sumario", None)
+                )
+            except Exception:
+                logger.exception("Falha ao gravar o manifesto dos autos")
             stats = result.get("statistics", {})
+            manifest_bit = f" | manifesto: {manifest_path}" if manifest_path else ""
             print(
-                f"OK: {pdf_path.name} -> {md_path} "
+                f"OK: {pdf_path.name} -> {md_path}{manifest_bit} "
                 f"({stats.get('total_pages', 0)} páginas, {stats.get('total_time', 0)}s)"
             )
         except (KeyboardInterrupt, ProcessingCancelledError):
