@@ -58,7 +58,9 @@ from core.page_layout import (
 )
 from core.pje_sumario import (
     detect_doc_kind_from_text,
+    extract_pdf_outline,
     extract_signature_ids,
+    extract_stamp_document_ids,
     load_sumario_for_pdf,
 )
 from utils.gpu_detector import gpu_detector
@@ -130,6 +132,7 @@ class KreuzbergOCREngine:
             str, Tuple[str, bool, Optional[str], List[str]]
         ] = OrderedDict()
         self._sumario = {}
+        self._outline = []
         self._layouts = {}
         self.enable_template_extraction = bool(
             getattr(self.config, "ENABLE_TEMPLATE_EXTRACTION", True)
@@ -286,6 +289,9 @@ class KreuzbergOCREngine:
 
             self._sumario = load_sumario_for_pdf(pdf_path, page_texts)
             logger.info("SUMÁRIO entries: %s", len(self._sumario))
+            self._outline = extract_pdf_outline(pdf_path)
+            if self._outline:
+                logger.info("PDF outline entries: %s", len(self._outline))
 
             self._layouts = {}
             classifications = classify_pdf_pages(
@@ -403,6 +409,7 @@ class KreuzbergOCREngine:
 
             return {
                 "pages": pages_data,
+                "outline": [e.to_dict() for e in (self._outline or [])],
                 "statistics": stats,
                 "metadata": {
                     "filename": pdf_path.name,
@@ -415,6 +422,7 @@ class KreuzbergOCREngine:
                     "log_path": str(log_path),
                     "run_suffix": final_suffix,
                     "sumario_docs": len(self._sumario),
+                    "outline_entries": len(self._outline or []),
                     "template_extraction": self.enable_template_extraction,
                     "vlm_fallback": self.enable_vlm_fallback,
                     "vlm_model": self.vlm_model,
@@ -468,7 +476,17 @@ class KreuzbergOCREngine:
         subtype = classification.subtype
         fls = classification.stamp.fls
         stamp = classification.stamp
-        sig_ids = list(stamp.signature_ids or extract_signature_ids(raw_text or ""))
+        sig_ids: List[str] = []
+        seen_sig_ids = set()
+        for candidate in (
+            list(getattr(stamp, "stamp_document_ids", None) or [])
+            + list(stamp.signature_ids or [])
+            + extract_stamp_document_ids(raw_text or "")
+        ):
+            norm_id = str(candidate).lower() if candidate else ""
+            if norm_id and norm_id not in seen_sig_ids:
+                seen_sig_ids.add(norm_id)
+                sig_ids.append(norm_id)
 
         device, library = self._device_library_for_class(page_class)
 
@@ -546,11 +564,31 @@ class KreuzbergOCREngine:
             page_data["text"] = (classification.residual_text or "").strip()
             page_data["signature_lines"] = self._signature_lines_from_raw(raw_text)
 
-        # Ensure signature metadata for MD post-processing
+        # Ensure signature metadata for MD post-processing and manifest generation
         if "signature_lines" not in page_data:
             page_data["signature_lines"] = self._signature_lines_from_raw(raw_text)
-        if not page_data.get("signature_ids"):
-            page_data["signature_ids"] = sig_ids
+        merged_ids: List[str] = []
+        seen_merged = set()
+        for source_ids in (
+            page_data.get("signature_ids") or [],
+            sig_ids,
+            extract_stamp_document_ids(page_data.get("ocr_text") or ""),
+            extract_stamp_document_ids(page_data.get("text") or ""),
+        ):
+            for candidate in source_ids:
+                norm_id = str(candidate).lower() if candidate else ""
+                if norm_id and norm_id not in seen_merged:
+                    seen_merged.add(norm_id)
+                    merged_ids.append(norm_id)
+        page_data["signature_ids"] = merged_ids
+        if not page_data.get("document_number"):
+            for txt_src in (page_data.get("ocr_text") or "", page_data.get("text") or ""):
+                doc_match = re.search(
+                    r"(?mi)N[uú]mero do documento\s*:\s*(\S+)", txt_src
+                )
+                if doc_match:
+                    page_data["document_number"] = doc_match.group(1).strip()
+                    break
 
         text = page_data.get("text") or ""
         page_data["word_count"] = len(text.split()) if text.strip() else 0
@@ -2452,12 +2490,16 @@ class KreuzbergOCREngine:
         return pages
 
     def _signature_lines_from_raw(self, raw_text: str) -> List[str]:
-        lines = []
+        lines: List[str] = []
+        seen = set()
         for match in re.finditer(
-            r"(?mi)^\s*Documento assinado eletronicamente por .+?$",
+            r"(?mi)^\s*(?:PJe['’]?\s+)?(?:Documento\s+)?Assinado eletronicamente por\b.+?$",
             raw_text or "",
         ):
-            lines.append(match.group(0).strip())
+            line = match.group(0).strip()
+            if line and line not in seen:
+                seen.add(line)
+                lines.append(line)
         return lines
 
     def _calculate_statistics(self, pages: List[Dict], total_time: float) -> Dict:

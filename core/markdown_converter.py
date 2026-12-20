@@ -18,10 +18,10 @@ _FLS_LINE_RE = re.compile(
     r"(?mi)^\s*Fls[._]?\s*:?\s*\d+(?:\s+\d+)?\s*$"
 )
 _SIGNATURE_LINE_RE = re.compile(
-    r"(?mi)^\s*Documento assinado eletronicamente por .+?$"
+    r"(?mi)^\s*(?:PJe['’]?\s+)?(?:Documento\s+)?Assinado eletronicamente por\b.+?$"
 )
 _SIGNATURE_ID_RE = re.compile(
-    r"(?mi)Documento assinado eletronicamente por .+?\s*-\s*([0-9A-Za-z]{7})\b"
+    r"(?mi)(?:Documento\s+)?Assinado eletronicamente por\b.+?[-–—−]\s*([0-9A-Fa-f]{7})\b"
 )
 _PJE_URL_LINE_RE = re.compile(
     r"(?mi)^\s*https?://[^\s]*pje[^\s]*\.jus\.br\S*\s*$"
@@ -195,6 +195,8 @@ class MarkdownConverter:
         return flags
 
     def _page_signature_ids(self, page: Dict) -> Set[str]:
+        from core.pje_sumario import extract_stamp_document_ids
+
         ids = page.get("signature_ids") or []
         result = {str(i).lower() for i in ids if i}
         if result:
@@ -207,8 +209,7 @@ class MarkdownConverter:
                 page.get("text") or "",
             ]
         )
-        for match in _SIGNATURE_ID_RE.finditer(blob):
-            result.add(match.group(1).lower())
+        result.update(extract_stamp_document_ids(blob))
         return result
 
     def _build_metadata_section(self, metadata: Dict, stats: Dict) -> List[str]:

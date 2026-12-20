@@ -239,6 +239,7 @@ class PJeStampMeta:
     fls: Optional[int] = None
     signature: Optional[str] = None
     signature_ids: List[str] = field(default_factory=list)
+    stamp_document_ids: List[str] = field(default_factory=list)
     validation_url: Optional[str] = None
     document_number: Optional[str] = None
     process_number: Optional[str] = None
@@ -334,6 +335,9 @@ def prefer_process_folio(numbers: Sequence[int]) -> Optional[int]:
 _SIGNATURE_RE = re.compile(
     r"(?mi)^\s*Documento assinado eletronicamente por .+?(?:\n|$)",
 )
+_ANY_SIGNATURE_LINE_RE = re.compile(
+    r"(?mi)^\s*(?:PJe['’]?\s+)?(?:Documento\s+)?Assinado eletronicamente por\b.+?(?:\n|$)",
+)
 _DIGITALLY_SIGNED_RE = re.compile(
     r"(?mi)^\s*Digitally signed by .+?(?:\n|$)",
 )
@@ -418,18 +422,19 @@ def _pdf_info_field(pdf_path: Path, field: str) -> Optional[str]:
 
 def extract_pje_stamp(text: str) -> PJeStampMeta:
     """Parse Fls. / signature / validation metadata from page text."""
-    from core.pje_sumario import extract_signature_ids
+    from core.pje_sumario import extract_signature_ids, extract_stamp_document_ids
 
     sanitized = (text or "").replace("\u00a0", " ")
     stamp = PJeStampMeta()
 
     stamp.fls = prefer_process_folio(collect_fls_numbers(sanitized))
 
-    sig_match = _SIGNATURE_RE.search(sanitized)
+    sig_match = _SIGNATURE_RE.search(sanitized) or _ANY_SIGNATURE_LINE_RE.search(sanitized)
     if sig_match:
         stamp.signature = sig_match.group(0).strip()
 
     stamp.signature_ids = extract_signature_ids(sanitized)
+    stamp.stamp_document_ids = extract_stamp_document_ids(sanitized)
 
     url_match = re.search(r"(?i)https?://[^\s]*pje[^\s]*\.jus\.br\S*", sanitized)
     if url_match:
@@ -1158,7 +1163,7 @@ def classify_pdf_pages(
         preserved_entry = entry
         if preserved_entry is None:
             preserved_entry = resolve_entry_for_page(
-                extract_stamp_document_ids(text or ""),
+                stamp_preview.stamp_document_ids or extract_stamp_document_ids(text or ""),
                 sumario,
             )
         exempt = bool(

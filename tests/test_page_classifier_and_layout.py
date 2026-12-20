@@ -16,7 +16,15 @@ from core.page_classifier import (
     list_pdf_images,
     mark_repeated_images,
 )
-from core.pje_sumario import detect_doc_kind_from_text, parse_sumario_text
+from core.pje_sumario import (
+    SumarioEntry,
+    detect_doc_kind_from_text,
+    extract_signature_ids,
+    extract_stamp_document_ids,
+    parse_outline_xml,
+    parse_sumario_text,
+    resolve_entry_for_page,
+)
 
 
 class PageLayoutTests(unittest.TestCase):
@@ -534,6 +542,121 @@ class PjeSumarioTests(unittest.TestCase):
             "CPF: 123.456.789-00"
         )
         self.assertEqual(detect_doc_kind_from_text(real_rg), "identidade")
+
+    def test_extract_stamp_document_ids_all_formats_and_ocr_variants(self):
+        # Carimbo atual com en-dash, prefixo ID e URL/Fls.: na mesma linha
+        current = (
+            "Documento assinado eletronicamente por RAFAEL DE SOUZA, "
+            "em 07/03/2026, às 19:42:07 – ID. 03CF0C8. Fls.: 12 https://pje.trt10.jus.br/val"
+        )
+        self.assertEqual(extract_signature_ids(current), ["03cf0c8"])
+        self.assertEqual(extract_stamp_document_ids(current), ["03cf0c8"])
+
+        # Carimbos antigos (não devem entrar em extract_signature_ids)
+        old_juntado = (
+            "Assinado eletronicamente por: RENATA - Juntado em: 13/05/2022 12:35:48 — 4EEF425"
+        )
+        old_short = "Assinado eletronicamente por: MARIA - 19/07/2022 15:35:07 - a1b2c3d"
+        only_juntado = "Juntado em: 19/07/2022 15:35:07 - f744e07"
+        self.assertEqual(extract_signature_ids(old_juntado), [])
+        self.assertEqual(extract_stamp_document_ids(old_juntado), ["4eef425"])
+        self.assertEqual(extract_stamp_document_ids(old_short), ["a1b2c3d"])
+        self.assertEqual(extract_stamp_document_ids(only_juntado), ["f744e07"])
+
+        # OCR sem hífen após horário e em 2 linhas
+        ocr_no_hyphen = (
+            "PJe Assinado eletronicamente por: MARCO AURELIO -Juntado em: 29/05/2023 09.25,01 ddbd314"
+        )
+        ocr_wrapped = (
+            "Documento assinado eletronicamente por GUSTAVO OLIVEIRA,\n"
+            "em 14/04/2026, às 19:26:10 - 87136a1"
+        )
+        broken_font = (
+            "Documen o ass nado e e on camen e po GUSTAVO OL VE RA GALVAO "
+            "em 14 04 2026 às 19 26 10 87136a1"
+        )
+        footer_id = "ID. 9A8B7C6 - Pág. 2"
+        self.assertEqual(extract_stamp_document_ids(ocr_no_hyphen), ["ddbd314"])
+        self.assertEqual(extract_signature_ids(ocr_wrapped), ["87136a1"])
+        self.assertEqual(extract_stamp_document_ids(ocr_wrapped), ["87136a1"])
+        self.assertEqual(extract_stamp_document_ids(broken_font), ["87136a1"])
+        self.assertEqual(extract_stamp_document_ids(footer_id), ["9a8b7c6"])
+
+        # Proteção contra falsos positivos (CNJ, nº documento longo, 'Juntado')
+        noise = (
+            "Assinado eletronicamente por: NOME - Juntado em: 19/07/2022\n"
+            "Número do processo: 0000271-70.2026.5.10.0009\n"
+            "Número do documento: 26041419251089900000052646069"
+        )
+        self.assertEqual(extract_stamp_document_ids(noise), [])
+
+    def test_sumario_nao_corta_palavras_nem_vaza_ctps_e_aceita_tabela_markdown(self):
+        layout_sample = "\n".join(
+            [
+                "SUMÁRIO",
+                "  Id.     Data da Assinatura      Documento                                                      Tipo",
+                "",
+                "                                                                                                 Declaração de",
+                "d3750ea   07/03/2026 19:42   2. Declaração de hipossuficiência                                  Hipossuficiência",
+                "",
+                "                                                                                             Carteira de Trabalho e",
+                "a30c61f   07/03/2026 19:42   3. CTPS aline                                                    Previdência Social",
+                "                                                                                                     (CTPS)",
+                "",
+                "1a9f400   07/03/2026 19:42   3.1. vaga de emprego anunciada pela VERISURE - exigência         Documento Diverso",
+                "                             de veículo próprio",
+            ]
+        )
+        entries = parse_sumario_text(layout_sample)
+        self.assertEqual(entries["d3750ea"].titulo, "2. Declaração de hipossuficiência")
+        self.assertEqual(entries["d3750ea"].tipo, "Declaração de Hipossuficiência")
+        self.assertEqual(
+            entries["a30c61f"].tipo, "Carteira de Trabalho e Previdência Social (CTPS)"
+        )
+        self.assertEqual(entries["1a9f400"].tipo, "Documento Diverso")
+        self.assertIn("de veículo próprio", entries["1a9f400"].titulo)
+
+        md_sample = "\n".join(
+            [
+                "## SUMÁRIO",
+                "| Id. | Data da Assinatura | Documento | Tipo |",
+                "| --- | --- | --- | --- |",
+                "| A1B2C3D | 10/01/2025 10:00 | Petição Inicial | Petição |",
+                "| | | complementar | Inicial |",
+                "| d4e5f6a | 11/01/2025 12:30:45 | CTPS Digital | CTPS |",
+            ]
+        )
+        md_entries = parse_sumario_text(md_sample)
+        self.assertEqual(md_entries["a1b2c3d"].titulo, "Petição Inicial complementar")
+        self.assertEqual(md_entries["a1b2c3d"].tipo, "Petição Inicial")
+        self.assertEqual(md_entries["d4e5f6a"].data_assinatura, "11/01/2025 12:30:45")
+
+        # Lookup case-insensitive mesmo com chaves em maiúsculas
+        upper_sumario = {"A1B2C3D": SumarioEntry("a1b2c3d", "Inicial", "Petição Inicial")}
+        resolved = resolve_entry_for_page(["a1b2c3d"], upper_sumario)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.doc_id, "a1b2c3d")
+
+    def test_parse_outline_xml(self):
+        xml = (
+            "<pdf2xml><outline>"
+            '<item page="1">07/03/2026 - Capa</item>'
+            '<item page="2">1. 07/03/2026 - Petição Inicial - 88155B4</item>'
+            '<item page="38">4. 07/03/2026 - Carteira de Trabalho e Previdência Social (CTPS) (3. CTPS aline) - a30c61f</item>'
+            '<item page="50">5. 30/07/2026 - Convenção Coletiva de Trabalho (CCT) (3. Fenaban (pg-1)) - 8f3c8cf</item>'
+            '<item page="970">12/08/2026 - Sumário</item>'
+            "</outline></pdf2xml>"
+        )
+        items = parse_outline_xml(xml)
+        self.assertEqual(len(items), 5)
+        self.assertTrue(items[0].is_capa)
+        self.assertEqual((items[1].page, items[1].doc_id, items[1].tipo), (2, "88155b4", "Petição Inicial"))
+        self.assertEqual(
+            (items[2].tipo, items[2].titulo),
+            ("Carteira de Trabalho e Previdência Social (CTPS)", "3. CTPS aline"),
+        )
+        self.assertEqual(items[3].titulo, "3. Fenaban (pg-1)")
+        self.assertTrue(items[4].is_sumario)
 
 
 if __name__ == "__main__":

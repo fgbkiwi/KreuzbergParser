@@ -6,6 +6,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import threading
@@ -23,7 +24,7 @@ prepare_paddle_gpu_runtime()
 
 from config import Config, ProcessingMode
 from core.kreuzberg_engine import KreuzbergOCREngine, ProcessingCancelledError
-from core.manifest import write_manifest
+from core.manifest import MIN_MANIFEST_COVERAGE, write_manifest
 from core.markdown_converter import MarkdownConverter
 from utils.logger import detach_process_log_file, setup_logger
 from utils.poppler import ensure_poppler
@@ -149,6 +150,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest_path = write_manifest(
                     result, md_path, getattr(engine, "_sumario", None)
                 )
+                if manifest_path and Path(manifest_path).is_file():
+                    cobertura = json.loads(
+                        Path(manifest_path).read_text(encoding="utf-8")
+                    ).get("cobertura") or {}
+                    uteis = int(cobertura.get("paginas_uteis") or 0)
+                    taxa = float(cobertura.get("taxa_identificacao") or 0.0)
+                    if uteis > 0 and taxa < MIN_MANIFEST_COVERAGE:
+                        msg = (
+                            f"AVISO: baixa cobertura no manifesto de {pdf_path.name}: "
+                            f"{cobertura.get('paginas_identificadas', 0)}/{uteis} páginas úteis "
+                            f"identificadas ({taxa * 100:.1f}%)."
+                        )
+                        logger.warning("%s", msg)
+                        print(msg, file=sys.stderr)
             except Exception:
                 logger.exception("Falha ao gravar o manifesto dos autos")
             stats = result.get("statistics", {})
